@@ -52,6 +52,10 @@ public class ClientActivity extends Activity {
     private volatile DataOutputStream out;
     private ExecutorService sender;
     private WifiManager.MulticastLock mcLock;
+    private WifiManager.WifiLock wifiLock;
+    private volatile long lastBeaconAt = 0;
+    private boolean dimOn = false;
+    private Button dimButton;
 
     private int frameW = 0, frameH = 0;
 
@@ -59,6 +63,8 @@ public class ClientActivity extends Activity {
     private final ArrayList<float[]> stroke = new ArrayList<>();
     private long downTime;
     private float lastX, lastY;
+    private long lastMoveSent;
+    private float[] lastRemote;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -88,9 +94,11 @@ public class ClientActivity extends Activity {
         bar.addView(barButton("●", () -> sendCmd("K HOME")));
         bar.addView(barButton("▢", () -> sendCmd("K RECENTS")));
         bar.addView(barButton("☀", () -> sendCmd("K WAKE")));
+        dimButton = barButton("🌙", () -> setDim(!dimOn));
+        bar.addView(dimButton);
         bar.addView(barButton("−", () -> sendCmd("K VOLDOWN")));
         bar.addView(barButton("+", () -> sendCmd("K VOLUP")));
-        bar.addView(barButton("⚙", this::askAddress));
+        bar.addView(barButton("⚙", this::menu));
         root.addView(bar, new LinearLayout.LayoutParams(-1, Ui.dp(this, 52)));
 
         setContentView(root);
@@ -117,8 +125,14 @@ public class ClientActivity extends Activity {
         mcLock = wm.createMulticastLock("RemoteScreen:discover");
         mcLock.setReferenceCounted(false);
         mcLock.acquire();
-        setOverlay(host == null ? "Looking for the Note 8 on Wi-Fi…\n\nStart sharing on it, or tap ⚙ to type its address."
-                : "Connecting to " + host + "…");
+        // Wi-Fi fără economie cât timp ești în ecran (latență mică pe Android 10+)
+        int mode = android.os.Build.VERSION.SDK_INT >= 29 ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+        wifiLock = wm.createWifiLock(mode, "RemoteScreen:client");
+        wifiLock.setReferenceCounted(false);
+        wifiLock.acquire();
+        setOverlay(host == null ? "Caut Note 8 pe Wi-Fi…\n\nPornește partajarea pe el sau atinge ⚙ ca să-i scrii adresa."
+                : "Mă conectez la " + host + "…");
+        ui.postDelayed(pinger, Proto.PING_MS);
         new Thread(this::discoverLoop, "discover").start();
         new Thread(this::connectLoop, "connect").start();
     }
@@ -130,6 +144,39 @@ public class ClientActivity extends Activity {
         closeSocket();
         if (sender != null) sender.shutdownNow();
         if (mcLock != null && mcLock.isHeld()) mcLock.release();
+        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        ui.removeCallbacks(pinger);
+    }
+
+    /** Semnal de viață spre Note 8, ca să știe că suntem tot aici. */
+    private final Runnable pinger = new Runnable() {
+        @Override public void run() {
+            if (!active) return;
+            if (socket != null) sendCmd("P");
+            ui.postDelayed(this, Proto.PING_MS);
+        }
+    };
+
+    private void setDim(boolean on) {
+        dimOn = on;
+        dimButton.setTextColor(on ? Color.rgb(255, 213, 79) : Color.WHITE);
+        if (socket != null) sendCmd(on ? "K DIM 1" : "K DIM 0");
+    }
+
+    private void menu() {
+        boolean auto = prefs.getBoolean("dim_auto", false);
+        String[] items = {
+                "Adresa Note 8…",
+                "🌙 Întunecă automat la conectare: " + (auto ? "DA" : "NU"),
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("Setări")
+                .setItems(items, (d, i) -> {
+                    if (i == 0) askAddress();
+                    else prefs.edit().putBoolean("dim_auto", !auto).apply();
+                })
+                .setNegativeButton("Închide", null)
+                .show();
     }
 
     private void setOverlay(String s) {
@@ -154,6 +201,7 @@ public class ClientActivity extends Activity {
                     DatagramPacket p = new DatagramPacket(buf, buf.length);
                     ds.receive(p);
                     String msg = new String(p.getData(), 0, p.getLength(), StandardCharsets.UTF_8);
+                    if (msg.startsWith(Proto.BEACON)) lastBeaconAt = SystemClock.uptimeMillis();
                     if (msg.startsWith(Proto.BEACON) && socket == null) {
                         String ip = p.getAddress().getHostAddress();
                         if (!ip.equals(host)) {
@@ -176,22 +224,28 @@ public class ClientActivity extends Activity {
                 continue;
             }
             Socket s = new Socket();
+            boolean wasConnected = false;
             try {
-                setOverlay("Connecting to " + h + "…");
+                setOverlay("Mă conectez la " + h + "…");
                 s.connect(new InetSocketAddress(h, Proto.TCP_PORT), 3000);
                 s.setTcpNoDelay(true);
+                s.setSoTimeout(Proto.TIMEOUT_MS);   // fără semn de la Note 8 = reconectare
                 socket = s;
                 out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
-                setOverlay("Connected, waiting for the picture…");
+                wasConnected = true;
+                setOverlay("Conectat, aștept imaginea…");
+                if (prefs.getBoolean("dim_auto", false) || dimOn) ui.post(() -> setDim(true));
                 DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 128 * 1024));
                 byte[] buf = new byte[256 * 1024];
                 boolean first = true;
                 while (active) {
                     int len = in.readInt();
-                    if (len <= 0 || len > 8 * 1024 * 1024) throw new java.io.IOException("bad frame");
+                    if (len == 0) continue;                       // semnal de viață
+                    if (len < 0 || len > 8 * 1024 * 1024) throw new java.io.IOException("bad frame");
                     if (buf.length < len) buf = new byte[len];
                     in.readFully(buf, 0, len);
                     Bitmap bmp = BitmapFactory.decodeByteArray(buf, 0, len);
+                    sendCmd("A");                                 // confirmare: Note 8 poate trimite următorul
                     if (bmp == null) continue;
                     if (first) { setOverlay(null); first = false; }
                     ui.post(() -> {
@@ -201,13 +255,18 @@ public class ClientActivity extends Activity {
                     });
                 }
             } catch (Exception e) {
-                if (active) setOverlay("Can't reach " + h + "\nRetrying… (is sharing started on the Note 8?)\n\nTap ⚙ to change the address.");
+                if (active) {
+                    boolean beacon = SystemClock.uptimeMillis() - lastBeaconAt < 6000;
+                    if (wasConnected) setOverlay("Legătura a căzut. Mă reconectez…");
+                    else if (!beacon) setOverlay("Note 8 nu partajează acum.\n\nPornește partajarea pe Note 8 (sau așteaptă repornirea automată).\n\nAtinge ⚙ ca să schimbi adresa.");
+                    else setOverlay("Nu ajung la " + h + "\nÎncerc din nou…\n\nAtinge ⚙ ca să schimbi adresa.");
+                }
             } finally {
                 try { s.close(); } catch (Exception ignored) {}
                 socket = null;
                 out = null;
             }
-            if (active) SystemClock.sleep(1500);
+            if (active) SystemClock.sleep(wasConnected ? 300 : 1500);
         }
     }
 
@@ -235,17 +294,17 @@ public class ClientActivity extends Activity {
         et.setHint("e.g. 192.168.1.50");
         if (host != null) et.setText(host);
         new AlertDialog.Builder(this)
-                .setTitle("Note 8 address")
-                .setMessage("Shown on the Note 8 under \"Share this screen\".")
+                .setTitle("Adresa Note 8")
+                .setMessage("Apare pe Note 8, în ecranul de partajare.")
                 .setView(et)
-                .setPositiveButton("Connect", (d, w) -> {
+                .setPositiveButton("Conectează", (d, w) -> {
                     String ip = et.getText().toString().trim();
                     if (ip.isEmpty()) return;
                     host = ip;
                     prefs.edit().putString("host", ip).apply();
                     closeSocket();
                 })
-                .setNegativeButton("Cancel", null)
+                .setNegativeButton("Renunță", null)
                 .show();
     }
 
@@ -262,42 +321,48 @@ public class ClientActivity extends Activity {
                 (nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1) ? 1 : 0};
     }
 
+    private static String pt(String c, float[] p) {
+        return String.format(Locale.US, "%s %.4f,%.4f", c, p[0], p[1]);
+    }
+
+    /** Atingere în timp real: apăsarea, fiecare mișcare și ridicarea pleacă imediat spre Note 8. */
     private boolean onTouch(MotionEvent e) {
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: {
-                stroke.clear();
                 float[] p = toRemote(e.getX(), e.getY());
-                if (p == null || p[2] == 0) return false;
-                stroke.add(p);
-                downTime = e.getEventTime();
+                if (p == null || p[2] == 0 || socket == null) return false;
+                sendCmd(pt("D", p));
+                lastRemote = p;
                 lastX = e.getX();
                 lastY = e.getY();
+                lastMoveSent = SystemClock.uptimeMillis();
                 return true;
             }
             case MotionEvent.ACTION_MOVE: {
-                if (stroke.isEmpty()) return true;
-                float min = Ui.dp(this, 6);
-                if (Math.hypot(e.getX() - lastX, e.getY() - lastY) >= min) {
+                if (lastRemote == null) return true;
+                long now = SystemClock.uptimeMillis();
+                if (now - lastMoveSent >= 16 && Math.hypot(e.getX() - lastX, e.getY() - lastY) >= Ui.dp(this, 2)) {
                     float[] p = toRemote(e.getX(), e.getY());
-                    if (p != null) stroke.add(p);
+                    if (p != null) {
+                        sendCmd(pt("M", p));
+                        lastRemote = p;
+                    }
                     lastX = e.getX();
                     lastY = e.getY();
+                    lastMoveSent = now;
                 }
                 return true;
             }
             case MotionEvent.ACTION_UP: {
-                if (stroke.isEmpty()) return true;
+                if (lastRemote == null) return true;
                 float[] p = toRemote(e.getX(), e.getY());
-                if (p != null && stroke.size() > 1) stroke.add(p);
-                long dur = e.getEventTime() - downTime;
-                if (stroke.size() == 1) dur = dur >= 500 ? Math.max(dur, 700) : 50; // tap or long-press
-                else dur = Math.max(80, Math.min(dur, 3000));
-                sendCmd(buildGesture(dur));
-                stroke.clear();
+                sendCmd(pt("U", p != null ? p : lastRemote));
+                lastRemote = null;
                 return true;
             }
             case MotionEvent.ACTION_CANCEL:
-                stroke.clear();
+                if (lastRemote != null) sendCmd(pt("U", lastRemote));
+                lastRemote = null;
                 return true;
             default:
                 return true;

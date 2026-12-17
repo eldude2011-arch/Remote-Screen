@@ -1,13 +1,16 @@
 package ro.eldude.remotescreen;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Color;
 import android.media.projection.MediaProjectionManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -19,53 +22,78 @@ import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.util.Collections;
 
-/** Setup screen on the shared phone (the Note 8). */
+/** Ecranul de pe telefonul partajat (Note 8). */
 public class HostActivity extends Activity {
+
+    /** Pornit automat (după oprire de sistem, repornirea telefonului…): cere captura și se ascunde. */
+    static final String EXTRA_AUTO = "auto";
 
     private static final int REQ_CAPTURE = 1;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private TextView ipText, a11yText, statusText;
-    private Button a11yButton, startButton;
+    private TextView ipText, a11yText, batteryText, settingsText, statusText;
+    private Button a11yButton, batteryButton, settingsButton, startButton;
+    private boolean auto = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         LinearLayout root = Ui.column(this);
 
-        root.addView(Ui.text(this, "Share this screen", 24));
+        root.addView(Ui.text(this, "Partajează acest ecran", 24));
 
         ipText = Ui.text(this, "", 18);
         ipText.setPadding(0, Ui.dp(this, 16), 0, Ui.dp(this, 16));
         root.addView(ipText);
 
-        root.addView(Ui.text(this, "Step 1: allow taps", 18));
-        a11yText = Ui.text(this, "", 14);
-        a11yText.setTextColor(Color.LTGRAY);
+        root.addView(step("Pasul 1: permite atingerile"));
+        a11yText = hint();
         root.addView(a11yText);
-        a11yButton = Ui.button(this, "Open Accessibility settings");
-        a11yButton.setOnClickListener(v ->
-                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        a11yButton = Ui.button(this, "Deschide setările de accesibilitate");
+        a11yButton.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         root.addView(a11yButton);
 
-        TextView s2 = Ui.text(this, "Step 2: start sharing", 18);
-        s2.setPadding(0, Ui.dp(this, 16), 0, 0);
-        root.addView(s2);
+        root.addView(step("Pasul 2: să nu fie închisă de economia de baterie"));
+        batteryText = hint();
+        root.addView(batteryText);
+        batteryButton = Ui.button(this, "Permite să ruleze mereu");
+        batteryButton.setOnClickListener(v -> askBattery());
+        root.addView(batteryButton);
+
+        root.addView(step("Pasul 3 (pentru 🌙): permite modificarea luminozității"));
+        settingsText = hint();
+        root.addView(settingsText);
+        settingsButton = Ui.button(this, "Permite modificarea setărilor");
+        settingsButton.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + getPackageName())));
+            } catch (Exception ignored) {}
+        });
+        root.addView(settingsButton);
+
+        root.addView(step("Pasul 4: pornește partajarea"));
         startButton = Ui.button(this, "");
         startButton.setOnClickListener(v -> toggle());
         root.addView(startButton);
 
         statusText = Ui.text(this, "", 16);
-        statusText.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 16));
+        statusText.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         root.addView(statusText);
 
+        Button log = Ui.button(this, "Jurnal (când și de ce s-a oprit)");
+        log.setOnClickListener(v -> showLog());
+        root.addView(log);
+
         TextView tips = Ui.text(this,
-                "Tips:\n"
-                + "• On the screen-capture prompt, tick \"Don't show again\" if offered.\n"
-                + "• Set the screen lock to None or Swipe, so the screen opens without a PIN.\n"
-                + "• You can turn the screen off; it wakes up (dimmed) when the other phone connects "
-                + "and turns off again after you disconnect.\n"
-                + "• Both phones must be on the same Wi-Fi.", 14);
+                "Sfaturi:\n"
+                + "• La permisiunea de captură bifează „Nu mai afișa”: așa repornește singură, fără să atingi telefonul.\n"
+                + "• Samsung: Setări → Îngrijire dispozitiv → Baterie → Limite utilizare în fundal → "
+                + "„Aplicații care nu intră niciodată în repaus” → adaugă Remote Screen.\n"
+                + "• În lista aplicațiilor recente, atinge iconița Remote Screen → „Blochează aplicația”.\n"
+                + "• Pune blocarea ecranului pe „Fără” sau „Glisare”, ca să se deschidă fără PIN.\n"
+                + "• Poți stinge ecranul; se aprinde (estompat) când se conectează celălalt telefon.\n"
+                + "• Ambele telefoane trebuie să fie pe același Wi-Fi.", 14);
         tips.setTextColor(Color.LTGRAY);
+        tips.setPadding(0, Ui.dp(this, 12), 0, 0);
         root.addView(tips);
 
         ScrollView sv = new ScrollView(this);
@@ -76,6 +104,37 @@ public class HostActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
         }
+        handleAuto(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleAuto(intent);
+    }
+
+    private void handleAuto(Intent i) {
+        if (i == null || i.getStringExtra(EXTRA_AUTO) == null) return;
+        auto = true;
+        if (!HostService.running) requestCapture();
+        else finishAuto();
+    }
+
+    private void finishAuto() {
+        auto = false;
+        moveTaskToBack(true);
+    }
+
+    private TextView step(String s) {
+        TextView t = Ui.text(this, s, 18);
+        t.setPadding(0, Ui.dp(this, 16), 0, 0);
+        return t;
+    }
+
+    private TextView hint() {
+        TextView t = Ui.text(this, "", 14);
+        t.setTextColor(Color.LTGRAY);
+        return t;
     }
 
     @Override
@@ -90,27 +149,65 @@ public class HostActivity extends Activity {
         handler.removeCallbacks(refresh);
     }
 
+    private boolean batteryOk() {
+        PowerManager pm = getSystemService(PowerManager.class);
+        return pm.isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    private void askBattery() {
+        try {
+            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Exception e) {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        }
+    }
+
+    private static void mark(Button b, boolean done) {
+        b.setEnabled(!done);
+        b.setAlpha(done ? 0.4f : 1f);
+    }
+
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
-            ipText.setText("This phone's address: " + localIp());
+            ipText.setText("Adresa acestui telefon: " + localIp());
             boolean a11y = ControlService.isRunning();
             a11yText.setText(a11y
-                    ? "✓ Remote Screen is allowed to tap."
-                    : "Find \"Remote Screen\" under Installed services (or Downloaded apps) and turn it on.");
-            a11yButton.setEnabled(!a11y);
-            a11yButton.setAlpha(a11y ? 0.4f : 1f);
-            startButton.setText(HostService.running ? "Stop sharing" : "Start sharing");
-            statusText.setText("Status: " + HostService.status);
+                    ? "✓ Remote Screen are voie să atingă ecranul."
+                    : "Caută „Remote Screen” la Servicii instalate (sau Aplicații descărcate) și pornește-l.");
+            mark(a11yButton, a11y);
+            boolean bat = batteryOk();
+            batteryText.setText(bat
+                    ? "✓ Nu e oprită de optimizarea bateriei. Pe Samsung vezi și sfaturile de jos."
+                    : "Altfel Android o închide după un timp și trebuie pornită din nou.");
+            mark(batteryButton, bat);
+            boolean ws = Settings.System.canWrite(HostActivity.this);
+            settingsText.setText(ws
+                    ? "✓ Poate pune ecranul la luminozitate minimă cât timp e controlat."
+                    : "Activează „Remote Screen” în lista care se deschide.");
+            mark(settingsButton, ws);
+            startButton.setText(HostService.running ? "Oprește partajarea" : "Pornește partajarea");
+            statusText.setText("Stare: " + HostService.status);
             handler.postDelayed(this, 1000);
         }
     };
 
     private void toggle() {
         if (HostService.running) {
+            HostService.userStopping = true;
+            AutoStart.setWanted(this, false);
             stopService(new Intent(this, HostService.class));
         } else {
-            MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
+            requestCapture();
+        }
+    }
+
+    private void requestCapture() {
+        MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
+        try {
             startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE);
+        } catch (Exception e) {
+            HostLog.add(this, "Nu pot cere captura: " + e.getMessage());
         }
     }
 
@@ -119,13 +216,34 @@ public class HostActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQ_CAPTURE) return;
         if (resultCode != RESULT_OK || data == null) {
-            HostService.status = "Screen capture permission was refused";
+            HostService.status = "Permisiunea de captură a fost refuzată";
+            HostLog.add(this, auto ? "Repornirea automată a fost refuzată (nu e bifat „Nu mai afișa”?)"
+                    : "Permisiunea de captură a fost refuzată");
+            auto = false;
             return;
         }
         Intent i = new Intent(this, HostService.class)
                 .putExtra(HostService.EXTRA_CODE, resultCode)
                 .putExtra(HostService.EXTRA_DATA, data);
         startForegroundService(i);
+        if (auto) finishAuto();
+    }
+
+    private void showLog() {
+        String t = HostLog.read(this);
+        TextView tv = Ui.text(this, t.isEmpty() ? "(jurnalul e gol)" : t, 12);
+        tv.setTextIsSelectable(true);
+        int p = Ui.dp(this, 16);
+        tv.setPadding(p, p, p, p);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(tv);
+        sv.post(() -> sv.fullScroll(ScrollView.FOCUS_DOWN));
+        new AlertDialog.Builder(this)
+                .setTitle("Jurnal")
+                .setView(sv)
+                .setPositiveButton("Închide", null)
+                .setNeutralButton("Golește", (d, w) -> HostLog.clear(this))
+                .show();
     }
 
     static String localIp() {
@@ -142,6 +260,6 @@ public class HostActivity extends Activity {
                 }
             }
         } catch (Exception ignored) {}
-        return "not on Wi-Fi";
+        return "nu e pe Wi-Fi";
     }
 }
