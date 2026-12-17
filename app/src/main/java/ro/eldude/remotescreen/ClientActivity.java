@@ -3,8 +3,9 @@ package ro.eldude.remotescreen;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
+import android.media.MediaCodec;
+import android.media.MediaCodecList;
+import android.media.MediaFormat;
 import android.graphics.Color;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
@@ -15,12 +16,14 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -33,16 +36,27 @@ import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Runs on the controlling phone: shows the other screen and sends touches. */
+/** Rulează pe telefonul tău: afișează video-ul de pe Note 8 și trimite atingerile. */
 public class ClientActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private ImageView screen;
+    private FrameLayout screen;          // zona video (atingerile se calculează față de ea)
+    private SurfaceView video;
+    private volatile Surface surface;
+
+    // decodorul video (folosit de firul de rețea; fiecare decodor are firul lui de afișare)
+    private MediaCodec decoder;
+    private String decMime;
+    private int decW, decH;
+    private byte[] codecConfig;
+    private boolean needKey = true;
+    private long pts = 0;
+    private volatile String fmtMime;
+    private volatile boolean shown = false;
     private TextView overlay;
     private SharedPreferences prefs;
 
@@ -60,7 +74,6 @@ public class ClientActivity extends Activity {
     private int frameW = 0, frameH = 0;
 
     // Touch tracking
-    private final ArrayList<float[]> stroke = new ArrayList<>();
     private long downTime;
     private float lastX, lastY;
     private long lastMoveSent;
@@ -78,10 +91,16 @@ public class ClientActivity extends Activity {
         root.setBackgroundColor(Color.BLACK);
 
         FrameLayout frame = new FrameLayout(this);
-        screen = new ImageView(this);
-        screen.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        screen.setOnTouchListener((v, e) -> onTouch(e));
-        frame.addView(screen, new FrameLayout.LayoutParams(-1, -1));
+        screen = frame;
+        video = new SurfaceView(this);
+        video.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder h) { surface = h.getSurface(); }
+            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { surface = h.getSurface(); }
+            @Override public void surfaceDestroyed(SurfaceHolder h) { surface = null; releaseDecoder(); }
+        });
+        frame.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        frame.setOnTouchListener((v, e) -> onTouch(e));
+        frame.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> fitVideo());
         overlay = Ui.text(this, "", 18);
         overlay.setGravity(Gravity.CENTER);
         overlay.setPadding(Ui.dp(this, 24), 0, Ui.dp(this, 24), 0);
@@ -234,25 +253,44 @@ public class ClientActivity extends Activity {
                 out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
                 wasConnected = true;
                 setOverlay("Conectat, aștept imaginea…");
+                shown = false;
+                needKey = true;
+                codecConfig = null;
+                // spunem ce știm decoda: H.265 dacă telefonul are decodor, altfel H.264
+                sendCmd(hevcDecoder() ? "H hevc,avc" : "H avc");
                 if (prefs.getBoolean("dim_auto", false) || dimOn) ui.post(() -> setDim(true));
-                DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 128 * 1024));
-                byte[] buf = new byte[256 * 1024];
-                boolean first = true;
+                DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 256 * 1024));
+                byte[] buf = new byte[512 * 1024];
                 while (active) {
                     int len = in.readInt();
                     if (len == 0) continue;                       // semnal de viață
-                    if (len < 0 || len > 8 * 1024 * 1024) throw new java.io.IOException("bad frame");
-                    if (buf.length < len) buf = new byte[len];
-                    in.readFully(buf, 0, len);
-                    Bitmap bmp = BitmapFactory.decodeByteArray(buf, 0, len);
-                    sendCmd("A");                                 // confirmare: Note 8 poate trimite următorul
-                    if (bmp == null) continue;
-                    if (first) { setOverlay(null); first = false; }
-                    ui.post(() -> {
-                        frameW = bmp.getWidth();
-                        frameH = bmp.getHeight();
-                        screen.setImageBitmap(bmp);
-                    });
+                    if (len < 1 || len > 16 * 1024 * 1024) throw new java.io.IOException("bad packet");
+                    byte type = in.readByte();
+                    int n = len - 1;
+                    if (buf.length < n) buf = new byte[n];
+                    in.readFully(buf, 0, n);
+                    if (type == Proto.T_FORMAT) {
+                        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(buf, 0, n);
+                        int fw = bb.getInt(), fh = bb.getInt();
+                        byte codec = bb.get();
+                        fmtMime = codec == Proto.CODEC_HEVC ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+                        codecConfig = null;
+                        releaseDecoder();
+                        needKey = true;
+                        decW = fw;
+                        decH = fh;
+                        ui.post(() -> { frameW = fw; frameH = fh; fitVideo(); });
+                    } else if (type == Proto.T_CONFIG) {
+                        codecConfig = java.util.Arrays.copyOf(buf, n);
+                        if (decoder != null) queue(codecConfig, codecConfig.length, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, 0);
+                    } else if (type == Proto.T_FRAME) {
+                        sendCmd("A");                             // confirmare: Note 8 poate trimite mai departe
+                        boolean key = buf[0] == 1;
+                        if (decoder == null && !ensureDecoder()) { needKey = true; continue; }
+                        if (needKey && !key) continue;
+                        if (queue(buf, n, 0, 1)) needKey = false;
+                        else { needKey = true; sendCmd("R"); }
+                    }
                 }
             } catch (Exception e) {
                 if (active) {
@@ -265,8 +303,113 @@ public class ClientActivity extends Activity {
                 try { s.close(); } catch (Exception ignored) {}
                 socket = null;
                 out = null;
+                releaseDecoder();
             }
             if (active) SystemClock.sleep(wasConnected ? 300 : 1500);
+        }
+    }
+
+    // ---------------------------------------------------------------- video
+
+    private static Boolean hevcCache;
+
+    /** Are telefonul ăsta decodor H.265? */
+    private static boolean hevcDecoder() {
+        if (hevcCache == null) {
+            try {
+                MediaFormat f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 1280, 720);
+                hevcCache = new MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(f) != null;
+            } catch (Exception e) {
+                hevcCache = false;
+            }
+        }
+        return hevcCache;
+    }
+
+    /** Creează decodorul când avem formatul și suprafața de afișare. Pe firul de rețea. */
+    private boolean ensureDecoder() {
+        if (decoder != null) return true;
+        Surface surf = surface;
+        String mime = fmtMime;
+        if (surf == null || !surf.isValid() || mime == null || decW == 0) return false;
+        try {
+            MediaFormat f = MediaFormat.createVideoFormat(mime, decW, decH);
+            if (android.os.Build.VERSION.SDK_INT >= 30) f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+            f.setInteger(MediaFormat.KEY_PRIORITY, 0);
+            MediaCodec c = MediaCodec.createDecoderByType(mime);
+            c.configure(f, surf, null, 0);
+            c.start();
+            decoder = c;
+            decMime = mime;
+            pts = 0;
+            needKey = true;
+            if (codecConfig != null) queue(codecConfig, codecConfig.length, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, 0);
+            sendCmd("R");                                         // vrem un cadru complet de la care să pornim
+            new Thread(() -> renderLoop(c), "render").start();
+            return true;
+        } catch (Exception e) {
+            setOverlay("Nu pot porni decodorul video: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** Pune un pachet în decodor. false = n-a încăput (decodorul e în urmă) sau eroare. */
+    private boolean queue(byte[] data, int len, int flags, int skip) {
+        MediaCodec c = decoder;
+        if (c == null) return false;
+        try {
+            int idx = c.dequeueInputBuffer(100_000);
+            if (idx < 0) return false;
+            java.nio.ByteBuffer in = c.getInputBuffer(idx);
+            in.clear();
+            in.put(data, skip, len - skip);
+            pts += 1_000_000L / Proto.FPS;
+            c.queueInputBuffer(idx, 0, len - skip, pts, flags);
+            return true;
+        } catch (Exception e) {
+            releaseDecoder();
+            return false;
+        }
+    }
+
+    /** Afișează fiecare cadru decodat imediat ce e gata. */
+    private void renderLoop(MediaCodec c) {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        while (active) {
+            try {
+                int idx = c.dequeueOutputBuffer(info, 20_000);
+                if (idx >= 0) {
+                    c.releaseOutputBuffer(idx, true);
+                    if (!shown) { shown = true; setOverlay(null); }
+                }
+            } catch (Exception e) {
+                return;   // decodorul a fost oprit
+            }
+        }
+    }
+
+    private void releaseDecoder() {
+        MediaCodec c = decoder;
+        decoder = null;
+        decMime = null;
+        if (c != null) {
+            try { c.stop(); } catch (Exception ignored) {}
+            try { c.release(); } catch (Exception ignored) {}
+        }
+    }
+
+    /** Video-ul în centru, cu proporțiile ecranului Note 8. */
+    private void fitVideo() {
+        if (frameW == 0 || frameH == 0 || screen.getWidth() == 0) return;
+        float vw = screen.getWidth(), vh = screen.getHeight();
+        float scale = Math.min(vw / frameW, vh / frameH);
+        int w = Math.round(frameW * scale), h = Math.round(frameH * scale);
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) video.getLayoutParams();
+        if (lp.width != w || lp.height != h) {
+            lp.width = w;
+            lp.height = h;
+            lp.gravity = Gravity.CENTER;
+            video.setLayoutParams(lp);
         }
     }
 
@@ -367,20 +510,6 @@ public class ClientActivity extends Activity {
             default:
                 return true;
         }
-    }
-
-    private String buildGesture(long dur) {
-        int n = stroke.size();
-        int step = Math.max(1, (int) Math.ceil(n / 40.0));
-        StringBuilder sb = new StringBuilder("G ").append(dur).append(' ');
-        for (int i = 0; i < n; i += step) appendPoint(sb, stroke.get(i));
-        if ((n - 1) % step != 0) appendPoint(sb, stroke.get(n - 1));
-        sb.setLength(sb.length() - 1);
-        return sb.toString();
-    }
-
-    private static void appendPoint(StringBuilder sb, float[] p) {
-        sb.append(String.format(Locale.US, "%.4f,%.4f;", p[0], p[1]));
     }
 
     // ---------------------------------------------------------------- keys
