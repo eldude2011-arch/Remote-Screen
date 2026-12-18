@@ -504,14 +504,19 @@ public class HostService extends Service {
 
     /** Trimite un pachet mic pe firul de control (nu blochează firul care l-a cerut). */
     private void sendCtl(Conn c, byte type, byte[] data) {
-        ctl.execute(() -> {
+        exec(() -> {
             try { c.packet(type, data, true); } catch (Exception e) { closeQuietly(c); }
         });
     }
 
+    /** Pe firul de control; după oprire nu mai face nimic (în loc să închidă aplicația). */
+    private void exec(Runnable r) {
+        try { ctl.execute(r); } catch (Exception ignored) {}
+    }
+
     private void reject(Conn c, byte why, String msg, String log) {
         HostLog.add(this, log);
-        ctl.execute(() -> {
+        exec(() -> {
             try {
                 byte[] m = utf(msg);
                 byte[] d = new byte[m.length + 1];
@@ -644,7 +649,7 @@ public class HostService extends Service {
                     if (proto != Proto.VERSION) {
                         HostLog.add(this, "Telefonul " + c.addr() + " are altă versiune (" + ver + "), Note 8 are "
                                 + BuildInfo.version(this) + ": actualizează-l pe cel mai vechi");
-                        ctl.execute(() -> closeQuietly(c));
+                        exec(() -> closeQuietly(c));
                         return;
                     }
                     continue;

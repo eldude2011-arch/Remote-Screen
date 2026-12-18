@@ -654,7 +654,14 @@ public class ClientActivity extends Activity {
         items.add("Muzica în notificare: " + onOff("music_notif", false));
         acts.add(() -> {
             flip("music_notif", false);
-            if (prefs.getBoolean("music_notif", false)) MusicService.start(this); else MusicService.stop(this);
+            if (prefs.getBoolean("music_notif", false)) {
+                // Android 13+: fără permisiunea de notificări, notificarea nu apare deloc
+                if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7);
+                }
+                MusicService.start(this);
+            } else MusicService.stop(this);
         });
         items.add("Adaugă scurtătură pe ecranul principal"); acts.add(() -> MainActivity.pinClientShortcut(this));
         items.add("Jurnal"); acts.add(() -> App.showLog(this, "Jurnal (telefonul ăsta)", ClientLog.read(this), () -> ClientLog.clear(this)));
