@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Remote Screen</string>
-    <string name="a11y_desc">Lets Remote Screen perform the taps and swipes you make on your other phone. Nothing is read or collected.</string>
+    <string name="a11y_desc">Permite aplicației Remote Screen să facă pe acest telefon atingerile și glisările de pe celălalt telefon și să scrie în câmpul de text selectat textul tastat acolo. Nu se colectează și nu se trimite nimic altundeva.</string>
 </resources>

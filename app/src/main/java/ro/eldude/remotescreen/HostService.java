@@ -88,12 +88,23 @@ public class HostService extends Service {
     private boolean waitKey = true;
     private byte[] codecConfig;
     private int bitrate, bitrateMin, bitrateMax;
+    private boolean encFast = false;
     private long lastRateChange = 0;
     private long rttSum = 0;
     private int rttCount = 0;
 
     private volatile boolean stopping = false;
-    private volatile Socket client;
+    /** Telefonul care primește video (cel mult unul). */
+    private volatile Conn video;
+    /** Telefoane conectate doar pentru controlul muzicii (notificarea). */
+    private final java.util.concurrent.CopyOnWriteArrayList<Conn> musicConns = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** Scrieri mici (răspunsuri, muzică, clipboard) pe un fir separat, nu pe cel principal. */
+    private final java.util.concurrent.ExecutorService ctl = java.util.concurrent.Executors.newSingleThreadExecutor();
+    /** Prioritatea cerută de telefonul cu video: true = răspuns rapid (calitate mai mică). */
+    private volatile boolean fastMode = false;
+    private MediaWatcher media;
+    private String lastClipFromPhone = null;
+    private android.content.ClipboardManager.OnPrimaryClipChangedListener clipListener;
     private ServerSocket server;
     private PowerManager.WakeLock cpuLock;
     private PowerManager.WakeLock screenLock;
@@ -147,6 +158,9 @@ public class HostService extends Service {
         AutoStart.scheduleWatchdog(this);
         HostLog.add(this, "Partajarea a pornit (" + BuildInfo.version(this) + ", video)");
         new Thread(this::serverLoop, "server").start();
+        media = new MediaWatcher(this, this::onMediaChanged);
+        media.start();
+        watchClipboard();
         new Thread(this::beaconLoop, "beacon").start();
         return START_STICKY;
     }
@@ -185,7 +199,8 @@ public class HostService extends Service {
         readRealSize();
         int shortReal = Math.min(realW, realH), longReal = Math.max(realW, realH);
         MediaCodecInfo.VideoCapabilities caps = videoCaps(mime);
-        for (int sh = Math.min(Proto.CAPTURE_SHORT_SIDE, shortReal); sh >= 240; sh -= 16) {
+        int want = fastMode ? Proto.CAPTURE_SHORT_SIDE_FAST : Proto.CAPTURE_SHORT_SIDE;
+        for (int sh = Math.min(want, shortReal); sh >= 240; sh -= 16) {
             int s = sh & ~15;
             int l = Math.round(s * (float) longReal / shortReal) & ~15;
             int w = realW <= realH ? s : l, h = realW <= realH ? l : s;
@@ -227,7 +242,7 @@ public class HostService extends Service {
     private void checkRotation() {
         if (stopping || display == null) return;
         if (encoder != null) {
-            int oldW = realW, oldH = realH;
+            int oldW = realW, oldH = realH;  // rotire
             readRealSize();
             if (realW != oldW || realH != oldH) {
                 HostLog.add(this, "Ecranul s-a rotit, refac video-ul");
@@ -240,7 +255,7 @@ public class HostService extends Service {
     /** Pornește (sau repornește) codorul pentru telefonul conectat. Doar pe firul "capture". */
     private void startEncoder(String wantMime) {
         stopEncoder();
-        if (client == null || display == null) return;
+        if (video == null || display == null) return;
         String[] order = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(wantMime)
                 ? new String[]{MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC}
                 : new String[]{MediaFormat.MIMETYPE_VIDEO_AVC};
@@ -249,11 +264,15 @@ public class HostService extends Service {
                 computeCaptureSize(mime);
                 boolean hevc = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime);
                 synchronized (lock) {
-                    if (encMime == null || !encMime.equals(mime) || bitrate == 0) {
-                        bitrate = hevc ? Proto.HEVC_START : Proto.AVC_START;
+                    boolean modeChanged = encFast != fastMode;
+                    if (encMime == null || !encMime.equals(mime) || bitrate == 0 || modeChanged) {
+                        bitrate = hevc ? (fastMode ? Proto.HEVC_START_FAST : Proto.HEVC_START)
+                                       : (fastMode ? Proto.AVC_START_FAST : Proto.AVC_START);
                     }
+                    encFast = fastMode;
                     bitrateMin = hevc ? Proto.HEVC_MIN : Proto.AVC_MIN;
-                    bitrateMax = hevc ? Proto.HEVC_MAX : Proto.AVC_MAX;
+                    bitrateMax = hevc ? (fastMode ? Proto.HEVC_MAX_FAST : Proto.HEVC_MAX)
+                                      : (fastMode ? Proto.AVC_MAX_FAST : Proto.AVC_MAX);
                     bitrate = Math.max(bitrateMin, Math.min(bitrateMax, bitrate));
                 }
                 MediaFormat f = MediaFormat.createVideoFormat(mime, capW, capH);
@@ -293,9 +312,10 @@ public class HostService extends Service {
                 display.resize(capW, capH, captureDpi());
                 display.setSurface(surf);
                 new Thread(() -> drainLoop(c, session), "encoder").start();
-                status = "Conectat: " + clientAddr() + " · " + (hevc ? "H.265" : "H.264") + " " + capW + "×" + capH;
+                status = "Conectat: " + clientAddr() + " · " + (hevc ? "H.265" : "H.264") + " " + capW + "×" + capH
+                        + (fastMode ? " · Răspuns" : "");
                 HostLog.add(this, "Video " + (hevc ? "H.265" : "H.264") + " " + capW + "×" + capH
-                        + ", " + (bitrate / 1000) + " kb/s");
+                        + ", " + (bitrate / 1000) + " kb/s" + (fastMode ? ", prioritate Răspuns" : ""));
                 return;
             } catch (Exception e) {
                 HostLog.add(this, "Codorul " + mime + " nu a pornit: " + e.getMessage());
@@ -358,11 +378,11 @@ public class HostService extends Service {
     private void onEncodedFrame(byte[] data, boolean key) {
         boolean askKey = false;
         synchronized (lock) {
-            if (client == null) return;
+            if (video == null) return;
             if (waitKey && !key) return;
             int queuedFrames = 0;
             for (Packet p : outQ) if (p.frame) queuedFrames++;
-            if (inFlight + queuedFrames >= Proto.MAX_IN_FLIGHT) {
+            if (inFlight + queuedFrames >= maxInFlight()) {
                 // rețeaua nu ține pasul: aruncăm ce s-a adunat și o luăm de la un cadru complet
                 clearFrames();
                 waitKey = true;
@@ -379,6 +399,8 @@ public class HostService extends Service {
         }
         if (askKey) requestKeyFrame();
     }
+
+    private int maxInFlight() { return fastMode ? Proto.MAX_IN_FLIGHT_FAST : Proto.MAX_IN_FLIGHT; }
 
     private void clearFrames() {
         Iterator<Packet> it = outQ.iterator();
@@ -421,9 +443,9 @@ public class HostService extends Service {
             if (t != null) { rttSum += now - t; rttCount++; }
             if (now - lastRateChange > 1500 && rttCount >= 10) {
                 long avg = rttSum / rttCount;
-                if (avg > 300) {
+                if (avg > (fastMode ? 150 : 300)) {
                     lowerBitrate(0.75f);
-                } else if (avg < 120 && bitrate < bitrateMax) {
+                } else if (avg < (fastMode ? 70 : 120) && bitrate < bitrateMax) {
                     bitrate = Math.min(bitrateMax, (int) (bitrate * 1.15f));
                     applyBitrate();
                     lastRateChange = now;
@@ -437,9 +459,76 @@ public class HostService extends Service {
 
     // ---------------------------------------------------------------- rețea
 
+    /** O legătură cu un telefon: video, doar muzică sau încă în prezentare. */
+    private static final class Conn {
+        final Socket s;
+        final DataOutputStream out;
+        final byte[] nonce = new byte[16];
+        volatile boolean hello, authed, music, clip, fast;
+        Conn(Socket s) throws java.io.IOException {
+            this.s = s;
+            this.out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), 64 * 1024));
+            new java.security.SecureRandom().nextBytes(nonce);
+        }
+        String addr() { return s.getInetAddress().getHostAddress(); }
+        /** Un pachet (tip + date); null = semnal de viață. Sigur din orice fir. */
+        void packet(byte type, byte[] data, boolean flush) throws java.io.IOException {
+            synchronized (out) {
+                if (data == null) {
+                    out.writeInt(0);
+                } else {
+                    out.writeInt(data.length + 1);
+                    out.writeByte(type);
+                    out.write(data);
+                }
+                if (flush) out.flush();
+            }
+        }
+    }
+
     private String clientAddr() {
-        Socket s = client;
-        return s == null ? "?" : s.getInetAddress().getHostAddress();
+        Conn c = video;
+        return c == null ? "?" : c.addr();
+    }
+
+    private static byte[] utf(String... parts) {
+        try {
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            DataOutputStream d = new DataOutputStream(bo);
+            for (String p : parts) d.writeUTF(p == null ? "" : p.length() > 10000 ? p.substring(0, 10000) : p);
+            return bo.toByteArray();
+        } catch (Exception e) {
+            return new byte[0];
+        }
+    }
+
+    /** Trimite un pachet mic pe firul de control (nu blochează firul care l-a cerut). */
+    private void sendCtl(Conn c, byte type, byte[] data) {
+        ctl.execute(() -> {
+            try { c.packet(type, data, true); } catch (Exception e) { closeQuietly(c); }
+        });
+    }
+
+    private void reject(Conn c, byte why, String msg, String log) {
+        HostLog.add(this, log);
+        ctl.execute(() -> {
+            try {
+                byte[] m = utf(msg);
+                byte[] d = new byte[m.length + 1];
+                d[0] = why;
+                System.arraycopy(m, 0, d, 1, m.length);
+                c.packet(Proto.T_REJECT, d, true);
+            } catch (Exception ignored) {}
+            closeQuietly(c);
+        });
+    }
+
+    private static void closeQuietly(Conn c) {
+        try { c.s.close(); } catch (Exception ignored) {}
+    }
+
+    private String pairCode() {
+        return getSharedPreferences("host", MODE_PRIVATE).getString("pair_code", "").trim();
     }
 
     private void serverLoop() {
@@ -447,27 +536,15 @@ public class HostService extends Service {
             server = new ServerSocket();
             server.setReuseAddress(true);
             server.bind(new java.net.InetSocketAddress(Proto.TCP_PORT));
+            new Thread(this::musicPinger, "music-ping").start();
             while (!stopping) {
                 Socket s = server.accept();
-                Socket old = client;
-                if (old != null) try { old.close(); } catch (Exception ignored) {}
                 s.setTcpNoDelay(true);
                 s.setSoTimeout(Proto.TIMEOUT_MS);
                 try { s.setSendBufferSize(256 * 1024); } catch (Exception ignored) {}
-                synchronized (lock) {
-                    inFlight = 0;
-                    sentAt.clear();
-                    outQ.clear();
-                    rttSum = 0;
-                    rttCount = 0;
-                    client = s;
-                }
-                status = "Conectat: " + s.getInetAddress().getHostAddress();
-                HostLog.add(this, "S-a conectat " + s.getInetAddress().getHostAddress());
-                wakeScreen();
-                new Thread(() -> sendLoop(s), "send").start();
-                new Thread(() -> readLoop(s), "read").start();
-                // codorul pornește când telefonul spune ce știe să decodeze ("H ...")
+                Conn c;
+                try { c = new Conn(s); } catch (Exception e) { try { s.close(); } catch (Exception ignored) {} continue; }
+                new Thread(() -> readLoop(c), "read").start();
             }
         } catch (Exception e) {
             if (!stopping) {
@@ -477,16 +554,37 @@ public class HostService extends Service {
         }
     }
 
-    private void sendLoop(Socket s) {
+    /** Telefonul a cerut video: devine telefonul cu imagine (îl înlocuiește pe cel vechi). */
+    private void becomeVideo(Conn c, String want) {
+        Conn old = video;
+        if (old != null && old != c) closeQuietly(old);
+        synchronized (lock) {
+            inFlight = 0;
+            sentAt.clear();
+            outQ.clear();
+            rttSum = 0;
+            rttCount = 0;
+            video = c;
+            fastMode = c.fast;
+        }
+        status = "Conectat: " + c.addr();
+        HostLog.add(this, "S-a conectat " + c.addr() + (Link.isTailscale(c.addr()) ? " (prin Tailscale)" : "")
+                + (fastMode ? ", prioritate Răspuns" : ""));
+        wakeScreen();
+        new Thread(() -> sendLoop(c), "send").start();
+        captureHandler.post(() -> { if (video == c) startEncoder(want); });
+        if (media != null) sendCtl(c, Proto.T_MEDIA, media.packet());
+    }
+
+    private void sendLoop(Conn c) {
         try {
-            DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), 64 * 1024));
             long lastSend = SystemClock.uptimeMillis();
-            while (!stopping && client == s) {
+            while (!stopping && video == c) {
                 Packet p = null;
                 synchronized (lock) {
-                    while (!stopping && client == s) {
+                    while (!stopping && video == c) {
                         Packet head = outQ.peekFirst();
-                        if (head != null && (!head.frame || inFlight < Proto.MAX_IN_FLIGHT)) {
+                        if (head != null && (!head.frame || inFlight < maxInFlight())) {
                             p = outQ.pollFirst();
                             if (p.frame) {
                                 inFlight++;
@@ -499,54 +597,144 @@ public class HostService extends Service {
                         lock.wait(Proto.PING_MS - idle);
                     }
                 }
-                if (stopping || client != s) break;
-                if (p == null) {
-                    out.writeInt(0);
-                } else {
-                    out.writeInt(p.data.length + 1);
-                    out.writeByte(p.type);
-                    out.write(p.data);
-                }
-                // trimitem imediat dacă nu mai e nimic în coadă
+                if (stopping || video != c) break;
                 boolean more;
                 synchronized (lock) { more = !outQ.isEmpty(); }
-                if (!more) out.flush();
+                if (p == null) c.packet((byte) 0, null, true);
+                else c.packet(p.type, p.data, !more);             // trimitem imediat dacă nu mai e nimic în coadă
                 lastSend = SystemClock.uptimeMillis();
             }
         } catch (Exception ignored) {
         }
-        dropClient(s, "trimitere");
+        dropClient(c, "trimitere");
     }
 
-    private void readLoop(Socket s) {
+    /** Semnal de viață pentru telefoanele conectate doar pentru muzică. */
+    private void musicPinger() {
+        while (!stopping) {
+            for (Conn c : musicConns) sendCtl(c, (byte) 0, null);
+            SystemClock.sleep(Proto.PING_MS);
+        }
+    }
+
+    private void readLoop(Conn c) {
         String why = "citire";
         try {
-            DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
-            while (!stopping && client == s) {
+            DataInputStream in = new DataInputStream(new BufferedInputStream(c.s.getInputStream()));
+            while (!stopping) {
                 String cmd = in.readUTF();
-                if (cmd.equals("A")) onAck();
-                else if (cmd.equals("P")) { /* semnal de viață */ }
-                else if (cmd.equals("R")) {
-                    synchronized (lock) { waitKey = true; clearFrames(); }
-                    requestKeyFrame();
+                if (cmd.equals("P")) continue;
+                if (cmd.equals("A")) { if (video == c) onAck(); continue; }
+
+                // ---- prezentarea: versiune, apoi cod
+                if (cmd.startsWith("V ")) {
+                    String[] p = cmd.split(" ");
+                    int proto = 0;
+                    try { proto = Integer.parseInt(p[1]); } catch (Exception ignored) {}
+                    String ver = p.length > 2 ? p[2] : "?";
+                    c.hello = true;
+                    java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                    DataOutputStream d = new DataOutputStream(bo);
+                    d.writeInt(Proto.VERSION);
+                    d.writeByte(pairCode().isEmpty() ? 0 : 1);
+                    d.write(c.nonce);
+                    d.writeUTF(tailscaleIp());
+                    d.writeUTF(BuildInfo.version(this));
+                    sendCtl(c, Proto.T_HELLO, bo.toByteArray());
+                    if (proto != Proto.VERSION) {
+                        HostLog.add(this, "Telefonul " + c.addr() + " are altă versiune (" + ver + "), Note 8 are "
+                                + BuildInfo.version(this) + ": actualizează-l pe cel mai vechi");
+                        ctl.execute(() -> closeQuietly(c));
+                        return;
+                    }
+                    continue;
+                }
+                if (!c.hello) {
+                    HostLog.add(this, "Telefonul " + c.addr() + " are o versiune veche a aplicației (0.3 sau mai veche): actualizează-l");
+                    closeQuietly(c);
+                    return;
+                }
+                if (cmd.startsWith("W ")) {
+                    String code = pairCode();
+                    if (code.isEmpty() || Link.hmac(code, c.nonce).equals(cmd.substring(2).trim())) {
+                        c.authed = true;
+                    } else {
+                        reject(c, Proto.REJECT_CODE_WRONG, "Cod de împerechere greșit.",
+                                "Cod de împerechere greșit de la " + c.addr());
+                        return;
+                    }
+                    continue;
+                }
+                if (!c.authed) {
+                    if (pairCode().isEmpty()) c.authed = true;
+                    else {
+                        reject(c, Proto.REJECT_CODE_NEEDED, "Note 8 cere codul de împerechere.",
+                                "Telefonul " + c.addr() + " nu are codul de împerechere");
+                        return;
+                    }
+                }
+
+                // ---- după prezentare
+                if (cmd.startsWith("Q ")) {
+                    c.fast = cmd.endsWith("1");
+                    if (video == c && c.fast != fastMode) {
+                        fastMode = c.fast;
+                        HostLog.add(this, "Prioritate: " + (fastMode ? "Răspuns" : "Imagine"));
+                        captureHandler.post(() -> { if (video == c && encoder != null) startEncoder(encMime); });
+                    }
                 } else if (cmd.startsWith("H")) {
                     String want = cmd.contains("hevc") ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
-                    captureHandler.post(() -> { if (client == s) startEncoder(want); });
-                } else main.post(() -> handle(cmd));
+                    musicConns.remove(c);
+                    becomeVideo(c, want);
+                } else if (cmd.equals("O")) {
+                    c.music = true;
+                    musicConns.add(c);
+                    HostLog.add(this, "Controlul muzicii conectat de la " + c.addr());
+                    if (media != null) sendCtl(c, Proto.T_MEDIA, media.packet());
+                } else if (cmd.equals("R")) {
+                    if (video == c) {
+                        synchronized (lock) { waitKey = true; clearFrames(); }
+                        requestKeyFrame();
+                    }
+                } else if (cmd.startsWith("Y")) {
+                    sendCtl(c, Proto.T_PONG, cmd.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                } else if (cmd.startsWith("MC ")) {
+                    String a = cmd.substring(3);
+                    main.post(() -> { if (media != null) media.command(a); });
+                } else if (cmd.equals("CBON")) {
+                    c.clip = true;
+                } else if (cmd.startsWith("CB ")) {
+                    String t = cmd.substring(3);
+                    main.post(() -> setClipboard(t));
+                } else if (cmd.startsWith("T ") || cmd.equals("T")) {
+                    String t = cmd.length() > 2 ? cmd.substring(2) : "";
+                    main.post(() -> typeText(t));
+                } else if (cmd.equals("E")) {
+                    main.post(() -> {
+                        ControlService cs = ControlService.get();
+                        if (cs == null || !cs.enter()) HostLog.add(this, "Enter nu merge pe acest Android (doar 11+)");
+                    });
+                } else if (video == c) {
+                    main.post(() -> handle(cmd));
+                }
             }
         } catch (java.net.SocketTimeoutException e) {
             why = "fără semn de la telefon " + (Proto.TIMEOUT_MS / 1000) + " s";
         } catch (Exception ignored) {
         }
-        dropClient(s, why);
+        dropClient(c, why);
     }
 
-    private void dropClient(Socket s, String why) {
-        try { s.close(); } catch (Exception ignored) {}
+    private void dropClient(Conn c, String why) {
+        closeQuietly(c);
+        if (musicConns.remove(c)) {
+            if (!stopping) HostLog.add(this, "Controlul muzicii s-a deconectat (" + why + ")");
+            return;
+        }
         boolean was = false;
         synchronized (lock) {
-            if (client == s) {
-                client = null;
+            if (video == c) {
+                video = null;
                 was = true;
                 outQ.clear();
                 status = "Aștept celălalt telefon…";
@@ -555,7 +743,7 @@ public class HostService extends Service {
             lock.notifyAll();
         }
         if (was) {
-            if (captureHandler != null) captureHandler.post(() -> { if (client == null) stopEncoder(); });
+            if (captureHandler != null) captureHandler.post(() -> { if (video == null) stopEncoder(); });
             if (!stopping) HostLog.add(this, "S-a deconectat (" + why + ")");
             main.post(() -> {
                 ControlService cs = ControlService.get();
@@ -563,6 +751,67 @@ public class HostService extends Service {
                 restoreBrightness();
             });
         }
+    }
+
+    // ---------------------------------------------------------------- text, clipboard, muzică
+
+    private void typeText(String t) {
+        ControlService cs = ControlService.get();
+        if (cs == null) { HostLog.add(this, "Tastatura: serviciul de accesibilitate e oprit"); return; }
+        int r = cs.setText(t);
+        if (r == ControlService.TEXT_NO_FIELD) HostLog.add(this, "Tastatura: niciun câmp de text selectat pe Note 8 (atinge întâi câmpul)");
+        else if (r == ControlService.TEXT_NO_ACCESS) HostLog.add(this, "Tastatura: serviciul de accesibilitate n-are voie să citească ecranul — oprește-l și pornește-l din nou în Setări → Accesibilitate");
+        else if (r == ControlService.TEXT_FAILED) HostLog.add(this, "Tastatura: câmpul n-a acceptat textul");
+    }
+
+    private void setClipboard(String t) {
+        try {
+            lastClipFromPhone = t;
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("Remote Screen", t));
+        } catch (Exception e) {
+            HostLog.add(this, "Clipboard: " + e.getMessage());
+        }
+    }
+
+    /** Pe Note 8 (Android 9) aplicația poate citi clipboard-ul și în fundal. */
+    private void watchClipboard() {
+        try {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            clipListener = () -> {
+                try {
+                    android.content.ClipData cd = cm.getPrimaryClip();
+                    if (cd == null || cd.getItemCount() == 0) return;
+                    CharSequence cs = cd.getItemAt(0).coerceToText(this);
+                    if (cs == null) return;
+                    String t = cs.toString();
+                    if (t.equals(lastClipFromPhone)) return;      // e chiar ce ne-a trimis telefonul
+                    Conn v = video;
+                    if (v != null && v.clip) sendCtl(v, Proto.T_CLIP, utf(t));
+                } catch (Exception ignored) {}
+            };
+            cm.addPrimaryClipChangedListener(clipListener);
+        } catch (Exception ignored) {}
+    }
+
+    /** Muzica de pe Note 8 s-a schimbat: anunțăm toate telefoanele conectate. */
+    private void onMediaChanged(byte[] pkt) {
+        Conn v = video;
+        if (v != null) sendCtl(v, Proto.T_MEDIA, pkt);
+        for (Conn c : musicConns) sendCtl(c, Proto.T_MEDIA, pkt);
+    }
+
+    /** Adresa Tailscale a lui Note 8 (100.64–127.x.x), dacă Tailscale e pornit. */
+    static String tailscaleIp() {
+        try {
+            for (java.net.NetworkInterface ni : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp()) continue;
+                for (java.net.InetAddress a : java.util.Collections.list(ni.getInetAddresses())) {
+                    if (a instanceof java.net.Inet4Address && Link.isTailscale(a.getHostAddress())) return a.getHostAddress();
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
     }
 
     private float[] xy(String s) {
@@ -719,8 +968,15 @@ public class HostService extends Service {
             AutoStart.scheduleRestart(this, 5000);
         }
         try { if (server != null) server.close(); } catch (Exception ignored) {}
-        Socket c = client;
-        if (c != null) try { c.close(); } catch (Exception ignored) {}
+        Conn c = video;
+        if (c != null) closeQuietly(c);
+        for (Conn m : musicConns) closeQuietly(m);
+        if (media != null) media.stop();
+        try {
+            if (clipListener != null)
+                ((android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).removePrimaryClipChangedListener(clipListener);
+        } catch (Exception ignored) {}
+        ctl.shutdown();
         synchronized (lock) { lock.notifyAll(); }
         if (captureHandler != null) {
             captureHandler.post(() -> {

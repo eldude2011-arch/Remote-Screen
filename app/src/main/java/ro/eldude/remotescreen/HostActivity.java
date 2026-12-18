@@ -30,8 +30,8 @@ public class HostActivity extends Activity {
 
     private static final int REQ_CAPTURE = 1;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private TextView ipText, a11yText, batteryText, settingsText, statusText;
-    private Button a11yButton, batteryButton, settingsButton, startButton;
+    private TextView ipText, a11yText, batteryText, settingsText, statusText, notifText;
+    private Button a11yButton, batteryButton, settingsButton, startButton, notifButton, codeButton;
     private boolean auto = false;
 
     @Override
@@ -70,6 +70,26 @@ public class HostActivity extends Activity {
         });
         root.addView(settingsButton);
 
+        root.addView(step("Opțional: controlul muzicii din notificare"));
+        notifText = hint();
+        root.addView(notifText);
+        notifButton = Ui.button(this, "Deschide „Acces la notificări”");
+        notifButton.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+            } catch (Exception ignored) {}
+        });
+        root.addView(notifButton);
+
+        root.addView(step("Opțional: cod de împerechere"));
+        TextView codeHint = hint();
+        codeHint.setText("Fără cod, orice telefon de pe Wi-Fi-ul tău care are aplicația se poate conecta. "
+                + "Cu cod, doar cele pe care l-ai scris (în ⚙ → Cod de împerechere).");
+        root.addView(codeHint);
+        codeButton = Ui.button(this, "");
+        codeButton.setOnClickListener(v -> askCode());
+        root.addView(codeButton);
+
         root.addView(step("Pasul 4: pornește partajarea"));
         startButton = Ui.button(this, "");
         startButton.setOnClickListener(v -> toggle());
@@ -80,7 +100,7 @@ public class HostActivity extends Activity {
         root.addView(statusText);
 
         Button log = Ui.button(this, "Jurnal (când și de ce s-a oprit)");
-        log.setOnClickListener(v -> showLog());
+        log.setOnClickListener(v -> App.showLog(this, "Jurnal Note 8", HostLog.read(this), () -> HostLog.clear(this)));
         root.addView(log);
 
         TextView tips = Ui.text(this,
@@ -105,6 +125,25 @@ public class HostActivity extends Activity {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
         }
         handleAuto(getIntent());
+        App.showCrashIfAny(this);
+    }
+
+    private void askCode() {
+        android.widget.EditText et = new android.widget.EditText(this);
+        et.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        et.setHint("ex. 4827 (gol = fără cod)");
+        et.setText(getSharedPreferences("host", MODE_PRIVATE).getString("pair_code", ""));
+        new AlertDialog.Builder(this)
+                .setTitle("Cod de împerechere")
+                .setMessage("Scrie același cod pe telefonul cu care controlezi (⚙ → Cod de împerechere).")
+                .setView(et)
+                .setPositiveButton("Salvează", (d, w) -> {
+                    String c = et.getText().toString().trim();
+                    getSharedPreferences("host", MODE_PRIVATE).edit().putString("pair_code", c).apply();
+                    HostLog.add(this, c.isEmpty() ? "Codul de împerechere a fost scos" : "Cod de împerechere setat");
+                })
+                .setNegativeButton("Renunță", null)
+                .show();
     }
 
     @Override
@@ -170,10 +209,18 @@ public class HostActivity extends Activity {
 
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
-            ipText.setText("Adresa acestui telefon: " + localIp());
+            String ts = HostService.tailscaleIp();
+            ipText.setText("Adresa acestui telefon: " + localIp()
+                    + (ts.isEmpty() ? "\nTailscale: oprit" : "\nAdresa Tailscale: " + ts));
+            boolean na = MediaWatcher.hasAccess(HostActivity.this);
+            notifText.setText(na ? "✓ Celălalt telefon poate vedea melodia și da ⏮ ⏯ ⏭."
+                    : "Activează „Remote Screen” în lista care se deschide. Nu citește notificările, doar playerul.");
+            mark(notifButton, na);
+            String code = getSharedPreferences("host", MODE_PRIVATE).getString("pair_code", "");
+            codeButton.setText(code.isEmpty() ? "Setează un cod (acum: fără cod)" : "Schimbă codul (acum: setat)");
             boolean a11y = ControlService.isRunning();
             a11yText.setText(a11y
-                    ? "✓ Remote Screen are voie să atingă ecranul."
+                    ? "✓ Remote Screen are voie să atingă ecranul. (Dacă tastatura nu scrie, oprește-l și pornește-l din nou.)"
                     : "Caută „Remote Screen” la Servicii instalate (sau Aplicații descărcate) și pornește-l.");
             mark(a11yButton, a11y);
             boolean bat = batteryOk();
@@ -227,23 +274,6 @@ public class HostActivity extends Activity {
                 .putExtra(HostService.EXTRA_DATA, data);
         startForegroundService(i);
         if (auto) finishAuto();
-    }
-
-    private void showLog() {
-        String t = HostLog.read(this);
-        TextView tv = Ui.text(this, t.isEmpty() ? "(jurnalul e gol)" : t, 12);
-        tv.setTextIsSelectable(true);
-        int p = Ui.dp(this, 16);
-        tv.setPadding(p, p, p, p);
-        ScrollView sv = new ScrollView(this);
-        sv.addView(tv);
-        sv.post(() -> sv.fullScroll(ScrollView.FOCUS_DOWN));
-        new AlertDialog.Builder(this)
-                .setTitle("Jurnal")
-                .setView(sv)
-                .setPositiveButton("Închide", null)
-                .setNeutralButton("Golește", (d, w) -> HostLog.clear(this))
-                .show();
     }
 
     static String localIp() {

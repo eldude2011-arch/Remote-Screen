@@ -2,17 +2,25 @@ package ro.eldude.remotescreen;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.media.MediaCodec;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
-import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -20,22 +28,28 @@ import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
-import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -44,40 +58,65 @@ import java.util.concurrent.Executors;
 public class ClientActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private SharedPreferences prefs;
+
+    // ---- interfață
+    private FrameLayout root;
     private FrameLayout screen;          // zona video (atingerile se calculează față de ea)
     private SurfaceView video;
     private volatile Surface surface;
+    private TextView overlay, indicator;
+    private LinearLayout bar;
+    private TextView floatBtn;
+    private View lip;
+    private LinearLayout keyRow;
+    private EditText keyInput;
+    private boolean barShown = true;
 
-    // decodorul video (folosit de firul de rețea; fiecare decodor are firul lui de afișare)
+    // ---- decodorul video (folosit de firul de rețea; fiecare decodor are firul lui de afișare)
     private MediaCodec decoder;
-    private String decMime;
     private int decW, decH;
     private byte[] codecConfig;
     private boolean needKey = true;
     private long pts = 0;
     private volatile String fmtMime;
     private volatile boolean shown = false;
-    private TextView overlay;
-    private SharedPreferences prefs;
 
+    // ---- legătura
     private volatile boolean active = false;
-    private volatile String host;
-    private volatile Socket socket;
-    private volatile DataOutputStream out;
+    private volatile Link link;
     private ExecutorService sender;
     private WifiManager.MulticastLock mcLock;
     private WifiManager.WifiLock wifiLock;
     private volatile long lastBeaconAt = 0;
     private boolean dimOn = false;
-    private Button dimButton;
+    private volatile boolean sentFast = false;
+    private ConnectivityManager.NetworkCallback netCb;
+    private boolean askedCode = false;
 
+    // ---- indicator
+    private volatile int framesShown = 0;
+    private volatile long bytesIn = 0;
+    private volatile long rttMs = -1;
+    private int lastFrames = 0;
+    private long lastBytes = 0;
+
+    // ---- imaginea: dreptunghiul de bază (fără zoom) și zoom-ul
     private int frameW = 0, frameH = 0;
+    private float bx, by, bw, bh;
+    private float zoom = 1f, tx = 0f, ty = 0f;
 
-    // Touch tracking
-    private long downTime;
+    // ---- atingere
     private float lastX, lastY;
     private long lastMoveSent;
     private float[] lastRemote;
+    private boolean pinching = false, ignoreUntilUp = false;
+    private float pinchSpan, pinchFx, pinchFy;
+    private float downX, downY;
+    private boolean downPending = false;
+
+    // ---- clipboard
+    private String lastClipSent = null, lastClipReceived = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -89,47 +128,59 @@ public class ClientActivity extends Activity {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             getWindow().setAttributes(lp);
         }
-        prefs = getSharedPreferences("client", MODE_PRIVATE);
-        host = prefs.getString("host", null);
+        prefs = Link.prefs(this);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
+        root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
 
-        FrameLayout frame = new FrameLayout(this);
-        screen = frame;
+        screen = new FrameLayout(this);
         video = new SurfaceView(this);
         video.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder h) { surface = h.getSurface(); }
             @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { surface = h.getSurface(); }
             @Override public void surfaceDestroyed(SurfaceHolder h) { surface = null; releaseDecoder(); }
         });
-        frame.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-        frame.setOnTouchListener((v, e) -> onTouch(e));
-        frame.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> fitVideo());
+        screen.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.TOP | Gravity.START));
+        screen.setOnTouchListener((v, e) -> onTouch(e));
+        screen.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l != or - ol || b - t != ob - ot) { fitVideo(); placeFloat(); placeLip(); }
+        });
         overlay = Ui.text(this, "", 18);
         overlay.setGravity(Gravity.CENTER);
         overlay.setPadding(Ui.dp(this, 24), 0, Ui.dp(this, 24), 0);
-        frame.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
-        root.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1f));
+        screen.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
 
-        LinearLayout bar = new LinearLayout(this);
-        bar.setBackgroundColor(Color.rgb(25, 25, 30));
-        bar.addView(barButton("◀", () -> sendCmd("K BACK")));
-        bar.addView(barButton("●", () -> sendCmd("K HOME")));
-        bar.addView(barButton("▢", () -> sendCmd("K RECENTS")));
-        bar.addView(barButton("☀", () -> sendCmd("K WAKE")));
-        dimButton = barButton("🌙", () -> setDim(!dimOn));
-        bar.addView(dimButton);
-        bar.addView(barButton("−", () -> sendCmd("K VOLDOWN")));
-        bar.addView(barButton("+", () -> sendCmd("K VOLUP")));
-        bar.addView(barButton("⚙", this::menu));
-        root.addView(bar, new LinearLayout.LayoutParams(-1, Ui.dp(this, 52)));
+        indicator = Ui.text(this, "", 11);
+        indicator.setTextColor(Color.rgb(200, 230, 201));
+        indicator.setBackgroundColor(Color.argb(140, 0, 0, 0));
+        indicator.setPadding(Ui.dp(this, 6), Ui.dp(this, 3), Ui.dp(this, 6), Ui.dp(this, 3));
+        FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+        ilp.setMargins(Ui.dp(this, 6), Ui.dp(this, 6), 0, 0);
+        screen.addView(indicator, ilp);
+
+        root.addView(screen, new FrameLayout.LayoutParams(-1, -1));
+
+        buildKeyRow();
+        root.addView(keyRow, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+
+        lip = new View(this);
+        lip.setOnTouchListener((v, e) -> onLipTouch(e));
+        root.addView(lip);
+
+        floatBtn = Ui.text(this, "☰", 20);
+        floatBtn.setGravity(Gravity.CENTER);
+        floatBtn.setOnTouchListener((v, e) -> onFloatTouch(e));
+        root.addView(floatBtn);
 
         setContentView(root);
+        applyBarMode();
+        applyFeatures();
+        App.showCrashIfAny(this);
     }
 
-    /** Ecran complet: ascunde bara de stare și butoanele Android (apar temporar la glisare de pe margine). */
+    // ---------------------------------------------------------------- ecran complet
+
+    /** Ascunde bara de stare și butoanele Android (apar temporar la glisare de pe margine). */
     @SuppressWarnings("deprecation")
     private void hideSystemBars() {
         getWindow().getDecorView().setSystemUiVisibility(
@@ -144,8 +195,17 @@ public class ClientActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) hideSystemBars();
+        if (hasFocus) {
+            hideSystemBars();
+            ui.postDelayed(this::sendClipboardIfChanged, 300);   // clipboard-ul se poate citi doar cu fereastra activă
+        }
     }
+
+    // ---------------------------------------------------------------- bara de butoane
+
+    private int mode() { return prefs.getInt("bar_mode", 0); }       // 0 fixă, 1 buton plutitor, 2 margine
+    private int edge() { return prefs.getInt("bar_edge", 0); }       // 0 dreapta, 1 stânga, 2 sus, 3 jos
+    private int barSize() { return Ui.dp(this, 52); }
 
     private Button barButton(String label, Runnable action) {
         Button b = new Button(this);
@@ -154,15 +214,332 @@ public class ClientActivity extends Activity {
         b.setTextColor(Color.WHITE);
         b.setBackgroundColor(Color.TRANSPARENT);
         b.setPadding(0, 0, 0, 0);
-        b.setOnClickListener(v -> action.run());
-        b.setLayoutParams(new LinearLayout.LayoutParams(0, -1, 1f));
+        b.setOnClickListener(v -> {
+            action.run();
+            if (mode() != 0) scheduleBarHide();
+        });
         return b;
     }
+
+    /** Construiește bara după setări: ▢ ● ◀ (⌨) ⚙, orizontală sau verticală. */
+    private void applyBarMode() {
+        if (bar != null) root.removeView(bar);
+        int m = mode();
+        boolean vertical = m == 2 && (edge() == 0 || edge() == 1);
+        bar = new LinearLayout(this);
+        bar.setOrientation(vertical ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        bar.setBackgroundColor(m == 0 ? Color.rgb(25, 25, 30) : Color.argb(225, 25, 25, 30));
+        List<Button> bs = new ArrayList<>();
+        bs.add(barButton("▢", () -> sendCmd("K RECENTS")));
+        bs.add(barButton("●", () -> sendCmd("K HOME")));
+        bs.add(barButton("◀", () -> sendCmd("K BACK")));
+        if (prefs.getBoolean("f_keyboard", false)) bs.add(barButton("⌨", this::toggleKeyboard));
+        bs.add(barButton("⚙", this::menu));
+        for (Button b : bs) {
+            bar.addView(b, vertical ? new LinearLayout.LayoutParams(-1, 0, 1f) : new LinearLayout.LayoutParams(0, -1, 1f));
+        }
+        FrameLayout.LayoutParams lp;
+        int s = barSize();
+        if (m == 0) lp = new FrameLayout.LayoutParams(-1, s, Gravity.BOTTOM);
+        else if (m == 1) lp = new FrameLayout.LayoutParams(-1, s, Gravity.BOTTOM);
+        else {
+            switch (edge()) {
+                case 0: lp = new FrameLayout.LayoutParams(s, -1, Gravity.END); break;
+                case 1: lp = new FrameLayout.LayoutParams(s, -1, Gravity.START); break;
+                case 2: lp = new FrameLayout.LayoutParams(-1, s, Gravity.TOP); break;
+                default: lp = new FrameLayout.LayoutParams(-1, s, Gravity.BOTTOM); break;
+            }
+            if (vertical) { lp.topMargin = Ui.dp(this, 40); lp.bottomMargin = Ui.dp(this, 40); }
+        }
+        root.addView(bar, lp);
+
+        FrameLayout.LayoutParams slp = (FrameLayout.LayoutParams) screen.getLayoutParams();
+        slp.bottomMargin = m == 0 ? s : 0;
+        screen.setLayoutParams(slp);
+
+        barShown = m == 0;
+        bar.setVisibility(barShown ? View.VISIBLE : View.GONE);
+        floatBtn.setVisibility(m == 1 ? View.VISIBLE : View.GONE);
+        lip.setVisibility(m == 2 ? View.VISIBLE : View.GONE);
+        placeFloat();
+        placeLip();
+        floatBtn.bringToFront();
+        lip.bringToFront();
+        bar.bringToFront();
+        keyRow.bringToFront();
+    }
+
+    private final Runnable hideBar = () -> {
+        if (mode() == 0) return;
+        barShown = false;
+        bar.setVisibility(View.GONE);
+        if (mode() == 1) floatBtn.setVisibility(View.VISIBLE);
+    };
+
+    private void showBar() {
+        barShown = true;
+        bar.setVisibility(View.VISIBLE);
+        bar.bringToFront();
+        scheduleBarHide();
+    }
+
+    private void scheduleBarHide() {
+        ui.removeCallbacks(hideBar);
+        ui.postDelayed(hideBar, prefs.getInt("bar_autohide", 4) * 1000L);
+    }
+
+    // ---- butonul plutitor: îl muți cu degetul, o atingere scoate bara
+
+    private float fdX, fdY, fStartX, fStartY;
+    private boolean fDrag;
+
+    private void placeFloat() {
+        if (floatBtn == null || root.getWidth() == 0) return;
+        int size = Ui.dp(this, prefs.getInt("float_size", 48));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(size, size, Gravity.TOP | Gravity.START);
+        lp.leftMargin = (int) ((root.getWidth() - size) * prefs.getFloat("float_x", 0.92f));
+        lp.topMargin = (int) ((root.getHeight() - size) * prefs.getFloat("float_y", 0.75f));
+        floatBtn.setLayoutParams(lp);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(Color.argb(200, 40, 40, 48));
+        bg.setStroke(Ui.dp(this, 1), Color.argb(160, 255, 255, 255));
+        floatBtn.setBackground(bg);
+        floatBtn.setAlpha(prefs.getInt("float_alpha", 70) / 100f);
+    }
+
+    private boolean onFloatTouch(MotionEvent e) {
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) floatBtn.getLayoutParams();
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                fdX = e.getRawX(); fdY = e.getRawY();
+                fStartX = lp.leftMargin; fStartY = lp.topMargin;
+                fDrag = false;
+                return true;
+            case MotionEvent.ACTION_MOVE: {
+                float dx = e.getRawX() - fdX, dy = e.getRawY() - fdY;
+                if (!fDrag && Math.hypot(dx, dy) > ViewConfiguration.get(this).getScaledTouchSlop()) fDrag = true;
+                if (fDrag) {
+                    lp.leftMargin = (int) Math.max(0, Math.min(root.getWidth() - floatBtn.getWidth(), fStartX + dx));
+                    lp.topMargin = (int) Math.max(0, Math.min(root.getHeight() - floatBtn.getHeight(), fStartY + dy));
+                    floatBtn.setLayoutParams(lp);
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_UP:
+                if (fDrag) {
+                    prefs.edit()
+                            .putFloat("float_x", lp.leftMargin / (float) Math.max(1, root.getWidth() - floatBtn.getWidth()))
+                            .putFloat("float_y", lp.topMargin / (float) Math.max(1, root.getHeight() - floatBtn.getHeight()))
+                            .apply();
+                } else if (barShown) {
+                    hideBar.run();
+                } else {
+                    showBar();
+                }
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    // ---- buza de pe margine: o tragi spre interior (sau o atingi) și apare bara
+
+    private float lipDX, lipDY;
+    private boolean lipOpened;
+
+    private int mm(float v) {
+        return Math.max(1, Math.round(v * getResources().getDisplayMetrics().xdpi / 25.4f));
+    }
+
+    private void placeLip() {
+        if (lip == null || root.getWidth() == 0) return;
+        int thick = mm(prefs.getInt("lip_mm", 2));
+        int lenMode = prefs.getInt("lip_len", 1);                  // 0 treime, 1 jumătate, 2 toată
+        float frac = lenMode == 0 ? 1 / 3f : lenMode == 1 ? 0.5f : 1f;
+        int e = edge();
+        boolean side = e == 0 || e == 1;
+        int len = (int) ((side ? root.getHeight() : root.getWidth()) * frac);
+        FrameLayout.LayoutParams lp;
+        switch (e) {
+            case 0: lp = new FrameLayout.LayoutParams(thick, len, Gravity.END | Gravity.CENTER_VERTICAL); break;
+            case 1: lp = new FrameLayout.LayoutParams(thick, len, Gravity.START | Gravity.CENTER_VERTICAL); break;
+            case 2: lp = new FrameLayout.LayoutParams(len, thick, Gravity.TOP | Gravity.CENTER_HORIZONTAL); break;
+            default: lp = new FrameLayout.LayoutParams(len, thick, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL); break;
+        }
+        lip.setLayoutParams(lp);
+        int a = Math.round(prefs.getInt("lip_alpha", 35) * 2.55f);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.argb(a, 255, 255, 255));
+        bg.setCornerRadius(thick / 2f);
+        lip.setBackground(bg);
+    }
+
+    private boolean onLipTouch(MotionEvent e) {
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                lipDX = e.getRawX(); lipDY = e.getRawY();
+                lipOpened = false;
+                return true;
+            case MotionEvent.ACTION_MOVE: {
+                float dx = e.getRawX() - lipDX, dy = e.getRawY() - lipDY;
+                float inward;
+                switch (edge()) {
+                    case 0: inward = -dx; break;
+                    case 1: inward = dx; break;
+                    case 2: inward = dy; break;
+                    default: inward = -dy; break;
+                }
+                if (!lipOpened && inward > mm(8)) { lipOpened = true; showBar(); }
+                return true;
+            }
+            case MotionEvent.ACTION_UP:
+                if (!lipOpened && Math.hypot(e.getRawX() - lipDX, e.getRawY() - lipDY) < mm(3)) {
+                    if (barShown) hideBar.run(); else showBar();
+                }
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    // ---------------------------------------------------------------- funcții opționale
+
+    private void applyFeatures() {
+        indicator.setVisibility(prefs.getBoolean("f_indicator", false) ? View.VISIBLE : View.GONE);
+        if (!prefs.getBoolean("f_keyboard", false)) keyRow.setVisibility(View.GONE);
+        if (!prefs.getBoolean("f_zoom", false)) { zoom = 1f; tx = 0; ty = 0; applyVideoRect(); }
+    }
+
+    // ---- tastatura telefonului tău
+
+    private final Runnable sendText = () -> sendCmd("T " + keyInput.getText());
+
+    private void buildKeyRow() {
+        keyRow = new LinearLayout(this);
+        keyRow.setOrientation(LinearLayout.HORIZONTAL);
+        keyRow.setBackgroundColor(Color.argb(235, 30, 30, 36));
+        keyRow.setPadding(Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 4));
+        keyRow.setVisibility(View.GONE);
+        keyInput = new EditText(this);
+        keyInput.setTextColor(Color.WHITE);
+        keyInput.setHintTextColor(Color.GRAY);
+        keyInput.setHint("Scrie aici → apare în câmpul selectat pe Note 8");
+        keyInput.setSingleLine(true);
+        keyInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        keyInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(Editable s) {
+                ui.removeCallbacks(sendText);
+                ui.postDelayed(sendText, 150);
+            }
+        });
+        keyInput.setOnEditorActionListener((v, id, ev) -> { enterKey(); return true; });
+        keyRow.addView(keyInput, new LinearLayout.LayoutParams(0, -2, 1f));
+        Button enter = Ui.button(this, "↵");
+        enter.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this, 52), -2));
+        enter.setOnClickListener(v -> enterKey());
+        keyRow.addView(enter);
+        Button close = Ui.button(this, "✕");
+        close.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this, 52), -2));
+        close.setOnClickListener(v -> toggleKeyboard());
+        keyRow.addView(close);
+    }
+
+    private void enterKey() {
+        ui.removeCallbacks(sendText);
+        sendText.run();
+        sendCmd("E");
+        if (!prefs.getBoolean("enter_hint_shown", false)) {
+            prefs.edit().putBoolean("enter_hint_shown", true).apply();
+            Toast.makeText(this, "Enter merge doar dacă Note 8 are Android 11+. Pe Android 9 atinge sugestia sau butonul de căutare din imagine.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void toggleKeyboard() {
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (keyRow.getVisibility() == View.VISIBLE) {
+            keyRow.setVisibility(View.GONE);
+            imm.hideSoftInputFromWindow(keyInput.getWindowToken(), 0);
+            hideSystemBars();
+        } else {
+            keyInput.setText("");
+            ui.removeCallbacks(sendText);
+            keyRow.setVisibility(View.VISIBLE);
+            keyRow.bringToFront();
+            keyInput.requestFocus();
+            ui.postDelayed(() -> imm.showSoftInput(keyInput, InputMethodManager.SHOW_IMPLICIT), 100);
+            if (!prefs.getBoolean("kb_hint_shown", false)) {
+                prefs.edit().putBoolean("kb_hint_shown", true).apply();
+                Toast.makeText(this, "Atinge întâi câmpul de text pe Note 8. Ce scrii aici înlocuiește textul din el.",
+                        Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    // ---- clipboard comun
+
+    private void sendClipboardIfChanged() {
+        if (!prefs.getBoolean("f_clip", false) || link == null) return;
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            ClipData cd = cm.getPrimaryClip();
+            if (cd == null || cd.getItemCount() == 0) return;
+            CharSequence cs = cd.getItemAt(0).coerceToText(this);
+            if (cs == null) return;
+            String t = cs.toString();
+            if (t.isEmpty() || t.equals(lastClipSent) || t.equals(lastClipReceived)) return;
+            if (t.length() > 8000) t = t.substring(0, 8000);
+            lastClipSent = t;
+            sendCmd("CB " + t);
+        } catch (Exception ignored) {}
+    }
+
+    private void onClipFromHost(String t) {
+        ui.post(() -> {
+            try {
+                lastClipReceived = t;
+                ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                cm.setPrimaryClip(ClipData.newPlainText("Note 8", t));
+                if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copiat de pe Note 8", Toast.LENGTH_SHORT).show();
+            } catch (Exception ignored) {}
+        });
+    }
+
+    // ---- indicator de conexiune
+
+    private final Runnable indicatorTick = new Runnable() {
+        @Override public void run() {
+            if (!active) return;
+            if (prefs.getBoolean("f_indicator", false)) {
+                Link l = link;
+                if (l != null) sendCmd("Y " + SystemClock.uptimeMillis());
+                int f = framesShown - lastFrames;
+                long b = bytesIn - lastBytes;
+                lastFrames = framesShown;
+                lastBytes = bytesIn;
+                if (l == null) indicator.setText("neconectat");
+                else {
+                    String codec = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(fmtMime) ? "H.265" : "H.264";
+                    indicator.setText(String.format(Locale.US, "%s · %s ms · %d fps · %.1f Mb/s · %s · %s",
+                            l.viaTailscale ? "Tailscale" : "Acasă",
+                            rttMs < 0 ? "?" : String.valueOf(rttMs), f, b * 8 / 1e6, codec,
+                            sentFast ? "Răspuns" : "Imagine"));
+                }
+            }
+            ui.postDelayed(this, 1000);
+        }
+    };
+
+    // ---------------------------------------------------------------- ciclul de viață
 
     @Override
     protected void onResume() {
         super.onResume();
         active = true;
+        askedCode = false;
         sender = Executors.newSingleThreadExecutor();
         WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
         mcLock = wm.createMulticastLock("RemoteScreen:discover");
@@ -173,53 +550,68 @@ public class ClientActivity extends Activity {
         wifiLock = wm.createWifiLock(mode, "RemoteScreen:client");
         wifiLock.setReferenceCounted(false);
         wifiLock.acquire();
-        setOverlay(host == null ? "Caut Note 8 pe Wi-Fi…\n\nPornește partajarea pe el sau atinge ⚙ ca să-i scrii adresa."
-                : "Mă conectez la " + host + "…");
+        setOverlay(Link.candidates(this, true).isEmpty()
+                ? "Caut Note 8 pe Wi-Fi…\n\nPornește partajarea pe el sau atinge ⚙ ca să-i scrii adresa."
+                : "Mă conectez la Note 8…");
         ui.postDelayed(pinger, Proto.PING_MS);
+        ui.postDelayed(indicatorTick, 1000);
+        watchNetwork(true);
         new Thread(this::discoverLoop, "discover").start();
         new Thread(this::connectLoop, "connect").start();
+        if (prefs.getBoolean("music_notif", false) && !MusicService.running) MusicService.start(this);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
         active = false;
-        closeSocket();
+        closeLink();
         if (sender != null) sender.shutdownNow();
         if (mcLock != null && mcLock.isHeld()) mcLock.release();
         if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
         ui.removeCallbacks(pinger);
+        ui.removeCallbacks(indicatorTick);
+        watchNetwork(false);
     }
 
     /** Semnal de viață spre Note 8, ca să știe că suntem tot aici. */
     private final Runnable pinger = new Runnable() {
         @Override public void run() {
             if (!active) return;
-            if (socket != null) sendCmd("P");
+            if (link != null) sendCmd("P");
             ui.postDelayed(this, Proto.PING_MS);
         }
     };
 
-    private void setDim(boolean on) {
-        dimOn = on;
-        dimButton.setTextColor(on ? Color.rgb(255, 213, 79) : Color.WHITE);
-        if (socket != null) sendCmd(on ? "K DIM 1" : "K DIM 0");
+    /** Când treci de pe Wi-Fi pe date (sau invers), prioritatea „automat” se schimbă din mers. */
+    private void watchNetwork(boolean on) {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        try {
+            if (on) {
+                netCb = new ConnectivityManager.NetworkCallback() {
+                    @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities c) { ui.post(() -> updatePriority()); }
+                    @Override public void onLost(Network n) { ui.post(() -> updatePriority()); }
+                };
+                cm.registerDefaultNetworkCallback(netCb);
+            } else if (netCb != null) {
+                cm.unregisterNetworkCallback(netCb);
+                netCb = null;
+            }
+        } catch (Exception ignored) {}
     }
 
-    private void menu() {
-        boolean auto = prefs.getBoolean("dim_auto", false);
-        String[] items = {
-                "Adresa Note 8…",
-                "🌙 Întunecă automat la conectare: " + (auto ? "DA" : "NU"),
-        };
-        new AlertDialog.Builder(this)
-                .setTitle("Setări")
-                .setItems(items, (d, i) -> {
-                    if (i == 0) askAddress();
-                    else prefs.edit().putBoolean("dim_auto", !auto).apply();
-                })
-                .setNegativeButton("Închide", null)
-                .show();
+    private void updatePriority() {
+        boolean f = Link.responseMode(this);
+        if (f != sentFast && link != null) {
+            sentFast = f;
+            sendCmd("Q " + (f ? 1 : 0));
+            ClientLog.add(this, "Prioritate: " + (f ? "Răspuns" : "Imagine"));
+        }
+    }
+
+    private void setDim(boolean on) {
+        dimOn = on;
+        if (link != null) sendCmd(on ? "K DIM 1" : "K DIM 0");
     }
 
     private void setOverlay(String s) {
@@ -230,9 +622,195 @@ public class ClientActivity extends Activity {
         });
     }
 
-    // ---------------------------------------------------------------- network
+    // ---------------------------------------------------------------- meniul ⚙
 
-    /** Listens for the shared phone's beacon so its address is found automatically. */
+    private String onOff(String key, boolean def) { return prefs.getBoolean(key, def) ? "DA" : "NU"; }
+
+    private void flip(String key, boolean def) { prefs.edit().putBoolean(key, !prefs.getBoolean(key, def)).apply(); }
+
+    private void menu() {
+        List<String> items = new ArrayList<>();
+        List<Runnable> acts = new ArrayList<>();
+        String[] modes = {"Fixă", "Buton plutitor", "Glisare de pe margine"};
+        boolean resp = prefs.getBoolean("prio_response", false);
+
+        items.add("Adrese Note 8 (acasă / Tailscale)…"); acts.add(this::askAddresses);
+        items.add("Cod de împerechere…"); acts.add(this::askCode);
+        items.add("Bara de butoane: " + modes[mode()] + "…"); acts.add(this::barSettings);
+        items.add("Prioritate: " + (resp ? "Răspuns" : "Imagine")); acts.add(() -> { flip("prio_response", false); updatePriority(); });
+        items.add("Răspuns automat pe date mobile: " + onOff("prio_auto_mobile", true));
+        acts.add(() -> { flip("prio_auto_mobile", true); updatePriority(); });
+        items.add("☀ Trezește ecranul Note 8"); acts.add(() -> sendCmd("K WAKE"));
+        items.add("🌙 Întunecă Note 8: " + (dimOn ? "PORNIT" : "OPRIT")); acts.add(() -> setDim(!dimOn));
+        items.add("🌙 Întunecă automat la conectare: " + onOff("dim_auto", false)); acts.add(() -> flip("dim_auto", false));
+        items.add("🔉 Volum Note 8 −"); acts.add(() -> sendCmd("K VOLDOWN"));
+        items.add("🔊 Volum Note 8 +"); acts.add(() -> sendCmd("K VOLUP"));
+        items.add("Indicator conexiune: " + onOff("f_indicator", false)); acts.add(() -> { flip("f_indicator", false); applyFeatures(); });
+        items.add("Zoom cu două degete: " + onOff("f_zoom", false)); acts.add(() -> { flip("f_zoom", false); applyFeatures(); });
+        items.add("Tastatură (⌨ în bară): " + onOff("f_keyboard", false));
+        acts.add(() -> { flip("f_keyboard", false); applyFeatures(); applyBarMode(); });
+        items.add("Clipboard comun: " + onOff("f_clip", false));
+        acts.add(() -> { flip("f_clip", false); if (prefs.getBoolean("f_clip", false)) { sendCmd("CBON"); sendClipboardIfChanged(); } });
+        items.add("Muzica în notificare: " + onOff("music_notif", false));
+        acts.add(() -> {
+            flip("music_notif", false);
+            if (prefs.getBoolean("music_notif", false)) MusicService.start(this); else MusicService.stop(this);
+        });
+        items.add("Adaugă scurtătură pe ecranul principal"); acts.add(() -> MainActivity.pinClientShortcut(this));
+        items.add("Jurnal"); acts.add(() -> App.showLog(this, "Jurnal (telefonul ăsta)", ClientLog.read(this), () -> ClientLog.clear(this)));
+
+        new AlertDialog.Builder(this)
+                .setTitle("Setări · v" + BuildInfo.version(this))
+                .setItems(items.toArray(new String[0]), (d, i) -> acts.get(i).run())
+                .setNegativeButton("Închide", null)
+                .show();
+    }
+
+    private LinearLayout dialogBox() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        int p = Ui.dp(this, 20);
+        l.setPadding(p, Ui.dp(this, 8), p, 0);
+        return l;
+    }
+
+    private interface IntFmt { String f(int v); }
+
+    /** Glisor care salvează și aplică imediat (vezi efectul pe loc). */
+    private void seek(LinearLayout l, String title, String key, int def, int min, int max, IntFmt fmt, Runnable apply) {
+        TextView t = new TextView(this);
+        int v = prefs.getInt(key, def);
+        t.setText(title + ": " + fmt.f(v));
+        t.setPadding(0, Ui.dp(this, 12), 0, 0);
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(max - min);
+        sb.setProgress(v - min);
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
+                t.setText(title + ": " + fmt.f(p + min));
+                prefs.edit().putInt(key, p + min).apply();
+                apply.run();
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+        l.addView(t);
+        l.addView(sb);
+    }
+
+    private void radios(LinearLayout l, String title, String key, int def, String[] labels, Runnable apply) {
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setPadding(0, Ui.dp(this, 12), 0, 0);
+        l.addView(t);
+        RadioGroup g = new RadioGroup(this);
+        g.setOrientation(RadioGroup.HORIZONTAL);
+        int cur = prefs.getInt(key, def);
+        for (int i = 0; i < labels.length; i++) {
+            RadioButton r = new RadioButton(this);
+            r.setText(labels[i]);
+            r.setId(View.generateViewId());
+            g.addView(r);
+            if (i == cur) r.setChecked(true);
+            final int idx = i;
+            r.setOnCheckedChangeListener((b, on) -> { if (on) { prefs.edit().putInt(key, idx).apply(); apply.run(); } });
+        }
+        l.addView(g);
+    }
+
+    private void barSettings() {
+        LinearLayout l = dialogBox();
+        LinearLayout extra = dialogBox();
+        extra.setPadding(0, 0, 0, 0);
+        Runnable rebuild = () -> {
+            applyBarMode();
+            extra.removeAllViews();
+            int m = mode();
+            if (m == 1) {
+                seek(extra, "Mărimea butonului", "float_size", 48, 32, 72, v -> v + " dp", this::placeFloat);
+                seek(extra, "Vizibilitate", "float_alpha", 70, 15, 100, v -> v + "%", this::placeFloat);
+            } else if (m == 2) {
+                radios(extra, "Marginea", "bar_edge", 0, new String[]{"Dreapta", "Stânga", "Sus", "Jos"}, this::applyBarMode);
+                seek(extra, "Grosimea buzei", "lip_mm", 2, 1, 5, v -> v + " mm", this::placeLip);
+                seek(extra, "Vizibilitatea buzei", "lip_alpha", 35, 0, 100, v -> v == 0 ? "invizibilă" : v + "%", this::placeLip);
+                radios(extra, "Lungimea buzei", "lip_len", 1, new String[]{"O treime", "Jumătate", "Toată"}, this::placeLip);
+            }
+            if (m != 0) seek(extra, "Se ascunde după", "bar_autohide", 4, 2, 10, v -> v + " s", () -> {});
+        };
+        radios(l, "Mod", "bar_mode", 0, new String[]{"Fixă", "Plutitor", "Margine"}, rebuild);
+        l.addView(extra);
+        rebuild.run();
+        if (mode() == 2) {
+            TextView h = new TextView(this);
+            h.setText("Jos se poate încurca cu glisarea Android pentru butoanele sistemului.");
+            h.setPadding(0, Ui.dp(this, 8), 0, 0);
+            l.addView(h);
+        }
+        ScrollView sv = new ScrollView(this);
+        sv.addView(l);
+        new AlertDialog.Builder(this)
+                .setTitle("Bara de butoane")
+                .setView(sv)
+                .setPositiveButton("Gata", null)
+                .show();
+    }
+
+    private void askAddresses() {
+        LinearLayout l = dialogBox();
+        TextView t1 = new TextView(this);
+        t1.setText("Acasă (Wi-Fi) — se găsește singură de obicei:");
+        l.addView(t1);
+        EditText home = new EditText(this);
+        home.setInputType(InputType.TYPE_CLASS_PHONE);
+        home.setHint("ex. 192.168.1.13");
+        home.setText(prefs.getString("host", ""));
+        l.addView(home);
+        TextView t2 = new TextView(this);
+        t2.setText("Tailscale (100.x.x.x) — o află singură după prima conectare de acasă, cu Tailscale pornit pe Note 8:");
+        t2.setPadding(0, Ui.dp(this, 12), 0, 0);
+        l.addView(t2);
+        EditText ts = new EditText(this);
+        ts.setInputType(InputType.TYPE_CLASS_PHONE);
+        ts.setHint("ex. 100.101.102.103");
+        ts.setText(prefs.getString("ts_host", ""));
+        l.addView(ts);
+        new AlertDialog.Builder(this)
+                .setTitle("Adrese Note 8")
+                .setView(l)
+                .setPositiveButton("Salvează", (d, w) -> {
+                    prefs.edit()
+                            .putString("host", home.getText().toString().trim())
+                            .putString("ts_host", ts.getText().toString().trim())
+                            .apply();
+                    closeLink();
+                })
+                .setNegativeButton("Renunță", null)
+                .show();
+    }
+
+    private void askCode() {
+        EditText et = new EditText(this);
+        et.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        et.setHint("codul setat pe Note 8");
+        et.setText(prefs.getString("pair_code", ""));
+        LinearLayout l = dialogBox();
+        l.addView(et);
+        new AlertDialog.Builder(this)
+                .setTitle("Cod de împerechere")
+                .setMessage("Același cod ca pe Note 8 (ecranul de partajare → Cod de împerechere). Gol = fără cod.")
+                .setView(l)
+                .setPositiveButton("Salvează", (d, w) -> {
+                    prefs.edit().putString("pair_code", et.getText().toString().trim()).apply();
+                    askedCode = false;
+                    closeLink();
+                })
+                .setNegativeButton("Renunță", null)
+                .show();
+    }
+
+    // ---------------------------------------------------------------- rețea
+
+    /** Ascultă anunțul lui Note 8 pe Wi-Fi, ca adresa de acasă să se găsească singură. */
     private void discoverLoop() {
         try (DatagramSocket ds = new DatagramSocket((java.net.SocketAddress) null)) {
             ds.setReuseAddress(true);
@@ -244,13 +822,12 @@ public class ClientActivity extends Activity {
                     DatagramPacket p = new DatagramPacket(buf, buf.length);
                     ds.receive(p);
                     String msg = new String(p.getData(), 0, p.getLength(), StandardCharsets.UTF_8);
-                    if (msg.startsWith(Proto.BEACON)) lastBeaconAt = SystemClock.uptimeMillis();
-                    if (msg.startsWith(Proto.BEACON) && socket == null) {
-                        String ip = p.getAddress().getHostAddress();
-                        if (!ip.equals(host)) {
-                            host = ip;
-                            prefs.edit().putString("host", ip).apply();
-                        }
+                    if (!msg.startsWith(Proto.BEACON)) continue;
+                    lastBeaconAt = SystemClock.uptimeMillis();
+                    String ip = p.getAddress().getHostAddress();
+                    if (link == null && !Link.isTailscale(ip) && !ip.equals(prefs.getString("host", null))) {
+                        prefs.edit().putString("host", ip).apply();
+                        ClientLog.add(this, "Am găsit Note 8 pe Wi-Fi: " + ip);
                     }
                 } catch (java.net.SocketTimeoutException ignored) {
                 }
@@ -260,76 +837,119 @@ public class ClientActivity extends Activity {
     }
 
     private void connectLoop() {
+        String lastFail = null;
         while (active) {
-            String h = host;
-            if (h == null) {
+            if (Link.candidates(this, true).isEmpty()) {
                 SystemClock.sleep(500);
                 continue;
             }
-            Socket s = new Socket();
+            Link l = null;
             boolean wasConnected = false;
+            long wait = 1500;
             try {
-                setOverlay("Mă conectez la " + h + "…");
-                s.connect(new InetSocketAddress(h, Proto.TCP_PORT), 3000);
-                s.setTcpNoDelay(true);
-                s.setSoTimeout(Proto.TIMEOUT_MS);   // fără semn de la Note 8 = reconectare
-                socket = s;
-                out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
+                boolean homeFirst = SystemClock.uptimeMillis() - lastBeaconAt < 6000 || Link.onWifi(this);
+                boolean fast = Link.responseMode(this);
+                l = Link.open(this, homeFirst, hevcDecoder() ? "H hevc,avc" : "H avc", fast);
+                sentFast = fast;
+                link = l;
                 wasConnected = true;
-                setOverlay("Conectat, aștept imaginea…");
+                lastFail = null;
+                String how = l.viaTailscale ? "prin Tailscale" : "acasă (Wi-Fi)";
+                ClientLog.add(this, "Conectat la " + l.address + " " + how + (fast ? ", prioritate Răspuns" : ""));
+                setOverlay("Conectat " + how + ", aștept imaginea…");
                 shown = false;
                 needKey = true;
                 codecConfig = null;
-                // spunem ce știm decoda: H.265 dacă telefonul are decodor, altfel H.264
-                sendCmd(hevcDecoder() ? "H hevc,avc" : "H avc");
+                rttMs = -1;
+                if (prefs.getBoolean("f_clip", false)) { sendCmd("CBON"); ui.post(this::sendClipboardIfChanged); }
                 if (prefs.getBoolean("dim_auto", false) || dimOn) ui.post(() -> setDim(true));
-                DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream(), 256 * 1024));
-                byte[] buf = new byte[512 * 1024];
-                while (active) {
-                    int len = in.readInt();
-                    if (len == 0) continue;                       // semnal de viață
-                    if (len < 1 || len > 16 * 1024 * 1024) throw new java.io.IOException("bad packet");
-                    byte type = in.readByte();
-                    int n = len - 1;
-                    if (buf.length < n) buf = new byte[n];
-                    in.readFully(buf, 0, n);
-                    if (type == Proto.T_FORMAT) {
-                        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(buf, 0, n);
-                        int fw = bb.getInt(), fh = bb.getInt();
-                        byte codec = bb.get();
-                        fmtMime = codec == Proto.CODEC_HEVC ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
-                        codecConfig = null;
-                        releaseDecoder();
-                        needKey = true;
-                        decW = fw;
-                        decH = fh;
-                        ui.post(() -> { frameW = fw; frameH = fh; fitVideo(); });
-                    } else if (type == Proto.T_CONFIG) {
-                        codecConfig = java.util.Arrays.copyOf(buf, n);
-                        if (decoder != null) queue(codecConfig, codecConfig.length, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, 0);
-                    } else if (type == Proto.T_FRAME) {
-                        sendCmd("A");                             // confirmare: Note 8 poate trimite mai departe
-                        boolean key = buf[0] == 1;
-                        if (decoder == null && !ensureDecoder()) { needKey = true; continue; }
-                        if (needKey && !key) continue;
-                        if (queue(buf, n, 0, 1)) needKey = false;
-                        else { needKey = true; sendCmd("R"); }
+                readLoop(l);
+            } catch (Link.Failure f) {
+                if (active) {
+                    String m = f.getMessage();
+                    if (!m.equals(lastFail)) ClientLog.add(this, m.replace("\n\n", " "));
+                    lastFail = m;
+                    boolean beacon = SystemClock.uptimeMillis() - lastBeaconAt < 6000;
+                    if (f.needCode) {
+                        setOverlay(m + "\n\nAtinge ⚙ → Cod de împerechere.");
+                        if (!askedCode) { askedCode = true; ui.post(this::askCode); }
+                        wait = 5000;
+                    } else if (!f.retry) {
+                        setOverlay(m);
+                        wait = 5000;
+                    } else if (!beacon && !Link.onWifi(this) && prefs.getString("ts_host", "").isEmpty()) {
+                        setOverlay("Nu ești pe Wi-Fi-ul de acasă și nu știu adresa Tailscale a lui Note 8.\n\n"
+                                + "Conectează-te o dată de acasă cu Tailscale pornit pe ambele, sau atinge ⚙ → Adrese.");
+                    } else if (!beacon && Link.onWifi(this)) {
+                        setOverlay("Note 8 nu partajează acum (sau nu e pe același Wi-Fi).\n\nPornește partajarea pe Note 8 sau atinge ⚙ → Adrese.");
+                    } else {
+                        setOverlay(m + "\nÎncerc din nou…\n\nAtinge ⚙ → Adrese ca să le schimbi.");
                     }
                 }
             } catch (Exception e) {
-                if (active) {
-                    boolean beacon = SystemClock.uptimeMillis() - lastBeaconAt < 6000;
-                    if (wasConnected) setOverlay("Legătura a căzut. Mă reconectez…");
-                    else if (!beacon) setOverlay("Note 8 nu partajează acum.\n\nPornește partajarea pe Note 8 (sau așteaptă repornirea automată).\n\nAtinge ⚙ ca să schimbi adresa.");
-                    else setOverlay("Nu ajung la " + h + "\nÎncerc din nou…\n\nAtinge ⚙ ca să schimbi adresa.");
+                if (active && wasConnected) {
+                    ClientLog.add(this, "Legătura a căzut: " + e.getClass().getSimpleName()
+                            + (e.getMessage() != null ? " " + e.getMessage() : ""));
+                    setOverlay("Legătura a căzut. Mă reconectez…");
                 }
             } finally {
-                try { s.close(); } catch (Exception ignored) {}
-                socket = null;
-                out = null;
+                link = null;
+                if (l != null) l.close();
                 releaseDecoder();
             }
-            if (active) SystemClock.sleep(wasConnected ? 300 : 1500);
+            if (active) SystemClock.sleep(wasConnected ? 300 : wait);
+        }
+    }
+
+    private void readLoop(Link l) throws Exception {
+        DataInputStream in = l.in;
+        byte[] buf = new byte[512 * 1024];
+        while (active) {
+            int len = in.readInt();
+            bytesIn += 4;
+            if (len == 0) continue;                       // semnal de viață
+            if (len < 1 || len > 16 * 1024 * 1024) throw new java.io.IOException("pachet ciudat");
+            byte type = in.readByte();
+            int n = len - 1;
+            if (buf.length < n) buf = new byte[n];
+            in.readFully(buf, 0, n);
+            bytesIn += len;
+            if (type == Proto.T_FRAME) {
+                sendCmd("A");                             // confirmare: Note 8 poate trimite mai departe
+                boolean key = buf[0] == 1;
+                if (decoder == null && !ensureDecoder()) { needKey = true; continue; }
+                if (needKey && !key) continue;
+                if (queue(buf, n, 0, 1)) needKey = false;
+                else { needKey = true; sendCmd("R"); }
+            } else if (type == Proto.T_FORMAT) {
+                java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(buf, 0, n);
+                int fw = bb.getInt(), fh = bb.getInt();
+                byte codec = bb.get();
+                fmtMime = codec == Proto.CODEC_HEVC ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+                codecConfig = null;
+                releaseDecoder();
+                needKey = true;
+                decW = fw;
+                decH = fh;
+                ClientLog.add(this, "Video " + (codec == Proto.CODEC_HEVC ? "H.265" : "H.264") + " " + fw + "×" + fh);
+                ui.post(() -> { frameW = fw; frameH = fh; fitVideo(); });
+            } else if (type == Proto.T_CONFIG) {
+                codecConfig = java.util.Arrays.copyOf(buf, n);
+                if (decoder != null) queue(codecConfig, codecConfig.length, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, 0);
+            } else if (type == Proto.T_PONG) {
+                try {
+                    String s = new String(buf, 0, n, StandardCharsets.UTF_8);
+                    rttMs = SystemClock.uptimeMillis() - Long.parseLong(s.substring(2).trim());
+                } catch (Exception ignored) {}
+            } else if (type == Proto.T_CLIP) {
+                if (prefs.getBoolean("f_clip", false)) {
+                    String t = new DataInputStream(new ByteArrayInputStream(buf, 0, n)).readUTF();
+                    onClipFromHost(t);
+                }
+            } else if (type == Proto.T_REJECT) {
+                throw Link.rejected(java.util.Arrays.copyOf(buf, n));
+            }
+            // 'M' (muzica) îl folosește notificarea, nu ecranul
         }
     }
 
@@ -364,7 +984,6 @@ public class ClientActivity extends Activity {
             c.configure(f, surf, null, 0);
             c.start();
             decoder = c;
-            decMime = mime;
             pts = 0;
             needKey = true;
             if (codecConfig != null) queue(codecConfig, codecConfig.length, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, 0);
@@ -372,6 +991,7 @@ public class ClientActivity extends Activity {
             new Thread(() -> renderLoop(c), "render").start();
             return true;
         } catch (Exception e) {
+            ClientLog.add(this, "Decodorul video n-a pornit: " + e);
             setOverlay("Nu pot porni decodorul video: " + e.getMessage());
             return false;
         }
@@ -391,6 +1011,7 @@ public class ClientActivity extends Activity {
             c.queueInputBuffer(idx, 0, len - skip, pts, flags);
             return true;
         } catch (Exception e) {
+            ClientLog.add(this, "Eroare la decodare, repornesc decodorul: " + e.getClass().getSimpleName());
             releaseDecoder();
             return false;
         }
@@ -404,6 +1025,7 @@ public class ClientActivity extends Activity {
                 int idx = c.dequeueOutputBuffer(info, 20_000);
                 if (idx >= 0) {
                     c.releaseOutputBuffer(idx, true);
+                    framesShown++;
                     if (!shown) { shown = true; setOverlay(null); }
                 }
             } catch (Exception e) {
@@ -415,75 +1037,69 @@ public class ClientActivity extends Activity {
     private void releaseDecoder() {
         MediaCodec c = decoder;
         decoder = null;
-        decMime = null;
         if (c != null) {
             try { c.stop(); } catch (Exception ignored) {}
             try { c.release(); } catch (Exception ignored) {}
         }
     }
 
-    /** Video-ul în centru, cu proporțiile ecranului Note 8. */
+    /** Dreptunghiul de bază: imaginea în centru, cu proporțiile ecranului Note 8. */
     private void fitVideo() {
         if (frameW == 0 || frameH == 0 || screen.getWidth() == 0) return;
         float vw = screen.getWidth(), vh = screen.getHeight();
         float scale = Math.min(vw / frameW, vh / frameH);
-        int w = Math.round(frameW * scale), h = Math.round(frameH * scale);
+        bw = frameW * scale;
+        bh = frameH * scale;
+        bx = (vw - bw) / 2f;
+        by = (vh - bh) / 2f;
+        clampZoom();
+        applyVideoRect();
+    }
+
+    private void clampZoom() {
+        if (zoom <= 1.02f) { zoom = 1f; tx = 0; ty = 0; return; }
+        tx = Math.max(bw - bw * zoom, Math.min(0, tx));
+        ty = Math.max(bh - bh * zoom, Math.min(0, ty));
+    }
+
+    private void applyVideoRect() {
+        if (bw == 0) return;
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) video.getLayoutParams();
-        if (lp.width != w || lp.height != h) {
+        int w = Math.round(bw * zoom), h = Math.round(bh * zoom);
+        int l = Math.round(bx + tx), t = Math.round(by + ty);
+        if (lp.width != w || lp.height != h || lp.leftMargin != l || lp.topMargin != t) {
             lp.width = w;
             lp.height = h;
-            lp.gravity = Gravity.CENTER;
+            lp.leftMargin = l;
+            lp.topMargin = t;
+            lp.gravity = Gravity.TOP | Gravity.START;
             video.setLayoutParams(lp);
         }
     }
 
-    private void closeSocket() {
-        Socket s = socket;
-        if (s != null) try { s.close(); } catch (Exception ignored) {}
+    private void closeLink() {
+        Link l = link;
+        if (l != null) l.close();
     }
 
     private void sendCmd(String cmd) {
         ExecutorService ex = sender;
         if (ex == null || ex.isShutdown()) return;
-        ex.execute(() -> {
-            DataOutputStream o = out;
-            if (o == null) return;
-            try {
-                o.writeUTF(cmd);
-                o.flush();
-            } catch (Exception ignored) {}
-        });
+        try {
+            ex.execute(() -> {
+                Link l = link;
+                if (l != null) l.send(cmd);
+            });
+        } catch (Exception ignored) {}
     }
 
-    private void askAddress() {
-        EditText et = new EditText(this);
-        et.setInputType(InputType.TYPE_CLASS_PHONE);
-        et.setHint("e.g. 192.168.1.50");
-        if (host != null) et.setText(host);
-        new AlertDialog.Builder(this)
-                .setTitle("Adresa Note 8")
-                .setMessage("Apare pe Note 8, în ecranul de partajare.")
-                .setView(et)
-                .setPositiveButton("Conectează", (d, w) -> {
-                    String ip = et.getText().toString().trim();
-                    if (ip.isEmpty()) return;
-                    host = ip;
-                    prefs.edit().putString("host", ip).apply();
-                    closeSocket();
-                })
-                .setNegativeButton("Renunță", null)
-                .show();
-    }
+    // ---------------------------------------------------------------- atingere
 
-    // ---------------------------------------------------------------- touch
-
-    /** Converts a touch on the image into 0..1 coordinates of the remote screen. */
+    /** O atingere pe imagine -> coordonatele 0..1 ale ecranului Note 8 (ține cont de zoom). */
     private float[] toRemote(float x, float y) {
-        if (frameW == 0 || frameH == 0) return null;
-        float vw = screen.getWidth(), vh = screen.getHeight();
-        float scale = Math.min(vw / frameW, vh / frameH);
-        float dx = (vw - frameW * scale) / 2f, dy = (vh - frameH * scale) / 2f;
-        float nx = (x - dx) / (frameW * scale), ny = (y - dy) / (frameH * scale);
+        if (frameW == 0 || frameH == 0 || bw == 0) return null;
+        float w = bw * zoom, h = bh * zoom;
+        float nx = (x - (bx + tx)) / w, ny = (y - (by + ty)) / h;
         return new float[]{Math.max(0, Math.min(1, nx)), Math.max(0, Math.min(1, ny)),
                 (nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1) ? 1 : 0};
     }
@@ -492,20 +1108,84 @@ public class ClientActivity extends Activity {
         return String.format(Locale.US, "%s %.4f,%.4f", c, p[0], p[1]);
     }
 
-    /** Atingere în timp real: apăsarea, fiecare mișcare și ridicarea pleacă imediat spre Note 8. */
+    /** Cu zoom pornit, apăsarea pleacă după 60 ms: dacă vine al doilea deget, e zoom, nu atingere. */
+    private final Runnable sendPendingDown = () -> {
+        if (!downPending) return;
+        downPending = false;
+        startRemoteTouch(downX, downY);
+    };
+
+    private void startRemoteTouch(float x, float y) {
+        float[] p = toRemote(x, y);
+        if (p == null || p[2] == 0 || link == null) return;
+        sendCmd(pt("D", p));
+        lastRemote = p;
+        lastX = x;
+        lastY = y;
+        lastMoveSent = SystemClock.uptimeMillis();
+    }
+
+    private void endRemoteTouch(float x, float y) {
+        if (lastRemote == null) return;
+        float[] p = toRemote(x, y);
+        sendCmd(pt("U", p != null ? p : lastRemote));
+        lastRemote = null;
+    }
+
     private boolean onTouch(MotionEvent e) {
+        if (mode() != 0 && barShown) scheduleBarHide();
+        boolean zoomOn = prefs.getBoolean("f_zoom", false);
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: {
+                pinching = false;
+                ignoreUntilUp = false;
                 float[] p = toRemote(e.getX(), e.getY());
-                if (p == null || p[2] == 0 || socket == null) return false;
-                sendCmd(pt("D", p));
-                lastRemote = p;
-                lastX = e.getX();
-                lastY = e.getY();
-                lastMoveSent = SystemClock.uptimeMillis();
+                if (p == null || p[2] == 0 || link == null) return true;
+                if (zoomOn) {
+                    downX = e.getX();
+                    downY = e.getY();
+                    downPending = true;
+                    ui.postDelayed(sendPendingDown, 60);
+                } else {
+                    startRemoteTouch(e.getX(), e.getY());
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                if (!zoomOn || e.getPointerCount() != 2) return true;
+                if (downPending) { downPending = false; ui.removeCallbacks(sendPendingDown); }
+                if (lastRemote != null) endRemoteTouch(lastX, lastY);
+                pinching = true;
+                pinchSpan = span(e);
+                pinchFx = (e.getX(0) + e.getX(1)) / 2f;
+                pinchFy = (e.getY(0) + e.getY(1)) / 2f;
                 return true;
             }
             case MotionEvent.ACTION_MOVE: {
+                if (pinching && e.getPointerCount() >= 2) {
+                    float sp = span(e);
+                    float fx = (e.getX(0) + e.getX(1)) / 2f, fy = (e.getY(0) + e.getY(1)) / 2f;
+                    float nz = Math.max(1f, Math.min(5f, zoom * (pinchSpan > 0 ? sp / pinchSpan : 1f)));
+                    // punctul de sub degete rămâne pe loc, apoi mutăm cu cât s-au mutat degetele
+                    float u = (fx - (bx + tx)) / zoom, v = (fy - (by + ty)) / zoom;
+                    tx = fx - bx - u * nz + (fx - pinchFx);
+                    ty = fy - by - v * nz + (fy - pinchFy);
+                    zoom = nz;
+                    clampZoom();
+                    applyVideoRect();
+                    pinchSpan = sp;
+                    pinchFx = fx;
+                    pinchFy = fy;
+                    return true;
+                }
+                if (pinching || ignoreUntilUp) return true;
+                if (downPending) {
+                    if (Math.hypot(e.getX() - downX, e.getY() - downY) > ViewConfiguration.get(this).getScaledTouchSlop()) {
+                        downPending = false;
+                        ui.removeCallbacks(sendPendingDown);
+                        startRemoteTouch(downX, downY);
+                    } else return true;
+                }
                 if (lastRemote == null) return true;
                 long now = SystemClock.uptimeMillis();
                 if (now - lastMoveSent >= 16 && Math.hypot(e.getX() - lastX, e.getY() - lastY) >= Ui.dp(this, 2)) {
@@ -520,27 +1200,42 @@ public class ClientActivity extends Activity {
                 }
                 return true;
             }
+            case MotionEvent.ACTION_POINTER_UP:
+                if (pinching) { pinching = false; ignoreUntilUp = true; }
+                return true;
             case MotionEvent.ACTION_UP: {
-                if (lastRemote == null) return true;
-                float[] p = toRemote(e.getX(), e.getY());
-                sendCmd(pt("U", p != null ? p : lastRemote));
-                lastRemote = null;
+                if (downPending) {
+                    // atingere scurtă cu un deget: o trimitem acum ca apăsare + ridicare
+                    downPending = false;
+                    ui.removeCallbacks(sendPendingDown);
+                    startRemoteTouch(downX, downY);
+                }
+                if (!pinching && !ignoreUntilUp) endRemoteTouch(e.getX(), e.getY());
+                pinching = false;
+                ignoreUntilUp = false;
                 return true;
             }
             case MotionEvent.ACTION_CANCEL:
+                downPending = false;
+                ui.removeCallbacks(sendPendingDown);
                 if (lastRemote != null) sendCmd(pt("U", lastRemote));
                 lastRemote = null;
+                pinching = false;
                 return true;
             default:
                 return true;
         }
     }
 
-    // ---------------------------------------------------------------- keys
+    private static float span(MotionEvent e) {
+        return (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1));
+    }
+
+    // ---------------------------------------------------------------- butoanele de volum
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (socket != null) {
+        if (link != null) {
             if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) { sendCmd("K VOLUP"); return true; }
             if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) { sendCmd("K VOLDOWN"); return true; }
         }

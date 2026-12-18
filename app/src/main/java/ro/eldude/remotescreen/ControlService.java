@@ -9,8 +9,9 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 
 /**
- * Accessibility service on the shared phone. It only performs the taps, swipes
- * and Back/Home/Recents sent by the controlling phone; it reads nothing.
+ * Serviciul de accesibilitate de pe Note 8: execută atingerile, glisările și Înapoi/Acasă/Recente
+ * trimise de celălalt telefon. Din ecran citește doar câmpul de text selectat, ca să scrie în el
+ * textul tastat pe telefonul tău.
  */
 public class ControlService extends AccessibilityService {
 
@@ -185,6 +186,48 @@ public class ControlService extends AccessibilityService {
         upPending = false;
         cur = null;
         pending.clear();
+    }
+
+    // ---------------------------------------------------------------- tastatura telefonului tău
+
+    static final int TEXT_OK = 0, TEXT_NO_FIELD = 1, TEXT_NO_ACCESS = 2, TEXT_FAILED = 3;
+
+    /** Înlocuiește textul din câmpul selectat pe Note 8. */
+    int setText(String text) {
+        android.view.accessibility.AccessibilityNodeInfo root;
+        try {
+            root = getRootInActiveWindow();
+        } catch (Exception e) {
+            return TEXT_NO_ACCESS;
+        }
+        if (root == null) return TEXT_NO_ACCESS;
+        android.view.accessibility.AccessibilityNodeInfo f = root.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT);
+        if (f == null || !f.isEditable()) return TEXT_NO_FIELD;
+        android.os.Bundle args = new android.os.Bundle();
+        args.putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+        boolean ok = f.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+        if (ok) {
+            // cursorul la final, ca la tastare normală
+            android.os.Bundle sel = new android.os.Bundle();
+            sel.putInt(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, text.length());
+            sel.putInt(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, text.length());
+            f.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
+        }
+        return ok ? TEXT_OK : TEXT_FAILED;
+    }
+
+    /** Enter / „Caută” în câmpul selectat. Android îl permite doar de la versiunea 11. */
+    boolean enter() {
+        if (android.os.Build.VERSION.SDK_INT < 30) return false;
+        try {
+            android.view.accessibility.AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) return false;
+            android.view.accessibility.AccessibilityNodeInfo f = root.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT);
+            if (f == null) return false;
+            return f.performAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     void key(String k) {
