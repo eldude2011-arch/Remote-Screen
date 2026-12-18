@@ -45,7 +45,8 @@ final class Updater {
     /** Ce a găsit pe GitHub. */
     static final class Release {
         final String version, url;
-        Release(String v, String u) { version = v; url = u; }
+        final long size;
+        Release(String v, String u, long sz) { version = v; url = u; size = sz; }
     }
 
     private static SharedPreferences prefs(Context c) {
@@ -68,7 +69,8 @@ final class Updater {
             JSONArray assets = j.getJSONArray("assets");
             for (int i = 0; i < assets.length(); i++) {
                 JSONObject a = assets.getJSONObject(i);
-                if (a.getString("name").endsWith(".apk")) return new Release(tag, a.getString("browser_download_url"));
+                if (a.getString("name").endsWith(".apk"))
+                    return new Release(tag, a.getString("browser_download_url"), a.optLong("size", 0));
             }
             return null;
         } finally {
@@ -179,7 +181,8 @@ final class Updater {
         } finally {
             h.disconnect();
         }
-        if (f.length() < 100_000) throw new Exception("fișier incomplet");
+        // trebuie să aibă exact mărimea anunțată de GitHub, altfel e o descărcare întreruptă
+        if (r.size > 0 ? f.length() != r.size : f.length() < 20_000) throw new Exception("fișier incomplet");
         return f;
     }
 
