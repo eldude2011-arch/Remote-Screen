@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Desenul iconiței adaptive, încadrat în zona sigură (66 din 108) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="0.56" android:scaleY="0.56" android:translateX="17" android:translateY="17">
+    <path android:fillColor="#FFFFFF" android:pathData="M30,20h32a10,10 0,0 1,10 10v68a10,10 0,0 1,-10 10h-32a10,10 0,0 1,-10 -10v-68a10,10 0,0 1,10 -10z"/>
+    <path android:fillColor="#43A047" android:pathData="M31,30h30a4,4 0,0 1,4 4v54a4,4 0,0 1,-4 4h-30a4,4 0,0 1,-4 -4v-54a4,4 0,0 1,4 -4z"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M38,61a8,8 0,1 0,16 0a8,8 0,1 0,-16 0z"/>
+    <path android:strokeColor="#99FFFFFF" android:strokeWidth="3" android:pathData="M32,61a14,14 0,1 0,28 0a14,14 0,1 0,-28 0"/>
+    <path android:strokeColor="#66BB6A" android:strokeWidth="4" android:strokeLineCap="round" android:pathData="M80,26a12,12 0,0 1,0 19M86,20a20,20 0,0 1,0 31"/>
+    <path android:fillColor="#66BB6A" android:pathData="M90,66h16a6,6 0,0 1,6 6v34a6,6 0,0 1,-6 6h-16a6,6 0,0 1,-6 -6v-34a6,6 0,0 1,6 -6z"/>
+    <path android:fillColor="#2E7D32" android:pathData="M90,72h16a2,2 0,0 1,2 2v28a2,2 0,0 1,-2 2h-16a2,2 0,0 1,-2 -2v-28a2,2 0,0 1,2 -2z"/>
+    </group>
+</vector>

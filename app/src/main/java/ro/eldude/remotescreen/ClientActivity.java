@@ -632,7 +632,7 @@ public class ClientActivity extends Activity {
     private FrameLayout panel;
     private ScrollView panelScroll;
     private LinearLayout panelBody;
-    private static final int ACCENT = Color.rgb(30, 136, 229);
+    private static final int ACCENT = Color.rgb(46, 125, 50);     // verde = pornit / ales
 
     private void menu() {
         if (panel != null) { closePanel(); return; }
@@ -826,12 +826,28 @@ public class ClientActivity extends Activity {
         sw.setTextSize(15);
         sw.setTextColor(Color.WHITE);
         sw.setChecked(prefs.getBoolean(key, def));
+        // pornit = șină verde + buton alb; oprit = gri (culorile temei ieșeau gri în ambele poziții)
+        int[][] states = {{android.R.attr.state_checked}, {}};
+        sw.setThumbTintList(new android.content.res.ColorStateList(states, new int[]{Color.WHITE, Color.rgb(158, 158, 158)}));
+        // șina proprie (cea a temei e semi-transparentă și diferă de la telefon la telefon)
+        android.graphics.drawable.StateListDrawable track = new android.graphics.drawable.StateListDrawable();
+        track.addState(new int[]{android.R.attr.state_checked}, trackShape(ACCENT));
+        track.addState(new int[]{}, trackShape(Color.rgb(58, 58, 68)));
+        sw.setTrackDrawable(track);
         sw.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         sw.setOnCheckedChangeListener((v, on) -> {
             prefs.edit().putBoolean(key, on).apply();
             after.run();
         });
         b.addView(sw, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private GradientDrawable trackShape(int color) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(Ui.dp(this, 8));
+        g.setSize(Ui.dp(this, 38), Ui.dp(this, 16));
+        return g;
     }
 
     /** Variante alăturate; cea aleasă e colorată. */
