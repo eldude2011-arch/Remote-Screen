@@ -714,6 +714,9 @@ public class HostService extends Service {
                 } else if (cmd.startsWith("T ") || cmd.equals("T")) {
                     String t = cmd.length() > 2 ? cmd.substring(2) : "";
                     main.post(() -> typeText(t));
+                } else if (cmd.equals("UPD")) {
+                    HostLog.add(this, "Actualizare cerută de pe " + c.addr());
+                    Updater.updateHost(this);
                 } else if (cmd.equals("E")) {
                     main.post(() -> {
                         ControlService cs = ControlService.get();

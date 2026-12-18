@@ -53,6 +53,7 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         App.showCrashIfAny(this);
+        Updater.check(this, false);
     }
 
     /** Ținând apăsat pe iconiță apare „Controlează Note 8”. */

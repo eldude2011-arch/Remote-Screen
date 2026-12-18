@@ -11,6 +11,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <!-- notificarea cu muzica de pe Note 8, pe telefonul tău -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- actualizare din aplicație: instalează versiunea nouă descărcată de pe GitHub (cu confirmarea ta) -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- să nu fie închisă de economia de baterie; repornire după boot -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
@@ -34,6 +36,8 @@
 
         <activity android:name=".HostActivity" android:exported="false"
             android:launchMode="singleTask" />
+
+        <receiver android:name=".Updater$Receiver" android:exported="false" />
 
         <receiver android:name=".AutoStart" android:exported="false">
             <intent-filter>

@@ -99,6 +99,10 @@ public class HostActivity extends Activity {
         statusText.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
         root.addView(statusText);
 
+        Button upd = Ui.button(this, "Caută actualizări (acum: v" + BuildInfo.version(this) + ")");
+        upd.setOnClickListener(v -> Updater.check(this, true));
+        root.addView(upd);
+
         Button log = Ui.button(this, "Jurnal (când și de ce s-a oprit)");
         log.setOnClickListener(v -> App.showLog(this, "Jurnal Note 8", HostLog.read(this), () -> HostLog.clear(this)));
         root.addView(log);
@@ -180,6 +184,7 @@ public class HostActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refresh.run();
+        if (!auto) Updater.check(this, false);
     }
 
     @Override

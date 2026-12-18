@@ -205,12 +205,12 @@ public class ClientActivity extends Activity {
 
     private int mode() { return prefs.getInt("bar_mode", 0); }       // 0 fixă, 1 buton plutitor, 2 margine
     private int edge() { return prefs.getInt("bar_edge", 0); }       // 0 dreapta, 1 stânga, 2 sus, 3 jos
-    private int barSize() { return Ui.dp(this, 52); }
+    private int barSize() { return Ui.dp(this, prefs.getInt("bar_size", 52)); }
 
     private Button barButton(String label, Runnable action) {
         Button b = new Button(this);
         b.setText(label);
-        b.setTextSize(20);
+        b.setTextSize(Math.max(12, prefs.getInt("bar_size", 52) * 0.38f));
         b.setTextColor(Color.WHITE);
         b.setBackgroundColor(Color.TRANSPARENT);
         b.setPadding(0, 0, 0, 0);
@@ -267,6 +267,7 @@ public class ClientActivity extends Activity {
         lip.bringToFront();
         bar.bringToFront();
         keyRow.bringToFront();
+        if (panel != null) panel.bringToFront();
     }
 
     private final Runnable hideBar = () -> {
@@ -559,6 +560,7 @@ public class ClientActivity extends Activity {
         new Thread(this::discoverLoop, "discover").start();
         new Thread(this::connectLoop, "connect").start();
         if (prefs.getBoolean("music_notif", false) && !MusicService.running) MusicService.start(this);
+        Updater.check(this, false);
     }
 
     @Override
@@ -622,38 +624,138 @@ public class ClientActivity extends Activity {
         });
     }
 
-    // ---------------------------------------------------------------- meniul ⚙
+    // ---------------------------------------------------------------- panoul de setări ⚙
+    //
+    // Rămâne deschis cât schimbi setări; comutatoarele arată starea fiecărei setări.
+    // Se închide cu ✕, atingând în afara lui sau cu butonul Înapoi.
 
-    private String onOff(String key, boolean def) { return prefs.getBoolean(key, def) ? "DA" : "NU"; }
-
-    private void flip(String key, boolean def) { prefs.edit().putBoolean(key, !prefs.getBoolean(key, def)).apply(); }
+    private FrameLayout panel;
+    private ScrollView panelScroll;
+    private LinearLayout panelBody;
+    private static final int ACCENT = Color.rgb(30, 136, 229);
 
     private void menu() {
-        List<String> items = new ArrayList<>();
-        List<Runnable> acts = new ArrayList<>();
-        String[] modes = {"Fixă", "Buton plutitor", "Glisare de pe margine"};
-        boolean resp = prefs.getBoolean("prio_response", false);
+        if (panel != null) { closePanel(); return; }
+        panel = new FrameLayout(this);
+        panel.setBackgroundColor(Color.argb(110, 0, 0, 0));
+        panel.setOnClickListener(v -> closePanel());
+        panelScroll = new ScrollView(this);
+        panelScroll.setBackgroundColor(Color.rgb(28, 28, 34));
+        panelScroll.setClickable(true);                       // atingerile pe panou nu-l închid
+        panelBody = new LinearLayout(this);
+        panelBody.setOrientation(LinearLayout.VERTICAL);
+        int p = Ui.dp(this, 16);
+        panelBody.setPadding(p, p, p, Ui.dp(this, 32));
+        panelScroll.addView(panelBody);
+        int w = Math.min(Ui.dp(this, 380), (int) (root.getWidth() * 0.92f));
+        panel.addView(panelScroll, new FrameLayout.LayoutParams(w, -1, Gravity.END));
+        root.addView(panel, new FrameLayout.LayoutParams(-1, -1));
+        buildPanel();
+    }
 
-        items.add("Adrese Note 8 (acasă / Tailscale)…"); acts.add(this::askAddresses);
-        items.add("Cod de împerechere…"); acts.add(this::askCode);
-        items.add("Bara de butoane: " + modes[mode()] + "…"); acts.add(this::barSettings);
-        items.add("Prioritate: " + (resp ? "Răspuns" : "Imagine")); acts.add(() -> { flip("prio_response", false); updatePriority(); });
-        items.add("Răspuns automat pe date mobile: " + onOff("prio_auto_mobile", true));
-        acts.add(() -> { flip("prio_auto_mobile", true); updatePriority(); });
-        items.add("☀ Trezește ecranul Note 8"); acts.add(() -> sendCmd("K WAKE"));
-        items.add("🌙 Întunecă Note 8: " + (dimOn ? "PORNIT" : "OPRIT")); acts.add(() -> setDim(!dimOn));
-        items.add("🌙 Întunecă automat la conectare: " + onOff("dim_auto", false)); acts.add(() -> flip("dim_auto", false));
-        items.add("🔉 Volum Note 8 −"); acts.add(() -> sendCmd("K VOLDOWN"));
-        items.add("🔊 Volum Note 8 +"); acts.add(() -> sendCmd("K VOLUP"));
-        items.add("Indicator conexiune: " + onOff("f_indicator", false)); acts.add(() -> { flip("f_indicator", false); applyFeatures(); });
-        items.add("Zoom cu două degete: " + onOff("f_zoom", false)); acts.add(() -> { flip("f_zoom", false); applyFeatures(); });
-        items.add("Tastatură (⌨ în bară): " + onOff("f_keyboard", false));
-        acts.add(() -> { flip("f_keyboard", false); applyFeatures(); applyBarMode(); });
-        items.add("Clipboard comun: " + onOff("f_clip", false));
-        acts.add(() -> { flip("f_clip", false); if (prefs.getBoolean("f_clip", false)) { sendCmd("CBON"); sendClipboardIfChanged(); } });
-        items.add("Muzica în notificare: " + onOff("music_notif", false));
-        acts.add(() -> {
-            flip("music_notif", false);
+    private void closePanel() {
+        if (panel == null) return;
+        root.removeView(panel);
+        panel = null;
+        hideSystemBars();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (panel != null) closePanel();
+        else super.onBackPressed();
+    }
+
+    /** Reface conținutul (ex. după ce schimbi modul barei), păstrând locul din listă. */
+    private void rebuildPanel() {
+        if (panel == null) return;
+        int y = panelScroll.getScrollY();
+        buildPanel();
+        panelScroll.post(() -> panelScroll.scrollTo(0, y));
+    }
+
+    private void buildPanel() {
+        LinearLayout b = panelBody;
+        b.removeAllViews();
+
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = Ui.text(this, "Setări", 22);
+        head.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView close = Ui.text(this, "✕", 22);
+        close.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        close.setOnClickListener(v -> closePanel());
+        head.addView(close);
+        b.addView(head);
+
+        // ---- Conexiune
+        section(b, "Conexiune");
+        Link l = link;
+        b.addView(info(l == null ? "Neconectat"
+                : (l.viaTailscale ? "Prin Tailscale" : "Acasă (Wi-Fi)") + " · " + l.address
+                  + "\nNote 8: v" + l.hostVersion + " · telefonul ăsta: v" + BuildInfo.version(this)));
+        b.addView(action("Adrese Note 8 (acasă / Tailscale)…", this::askAddresses));
+        b.addView(action("Cod de împerechere: " + (prefs.getString("pair_code", "").isEmpty() ? "fără" : "setat") + "…", this::askCode));
+        segmented(b, "Prioritate", new String[]{"Imagine", "Răspuns"}, prefs.getBoolean("prio_response", false) ? 1 : 0, i -> {
+            prefs.edit().putBoolean("prio_response", i == 1).apply();
+            updatePriority();
+        });
+        toggle(b, "Răspuns automat pe date mobile", "prio_auto_mobile", true, this::updatePriority);
+
+        // ---- Bara de butoane
+        section(b, "Bara de butoane");
+        segmented(b, "Mod", new String[]{"Fixă", "Plutitor", "Margine"}, mode(), i -> {
+            prefs.edit().putInt("bar_mode", i).apply();
+            applyBarMode();
+            rebuildPanel();
+        });
+        seek(b, mode() == 2 && (edge() == 0 || edge() == 1) ? "Lățimea barei" : "Înălțimea barei",
+                "bar_size", 52, 32, 64, v -> v + " dp", this::applyBarMode);
+        if (mode() == 1) {
+            seek(b, "Mărimea butonului", "float_size", 48, 32, 72, v -> v + " dp", this::placeFloat);
+            seek(b, "Vizibilitatea butonului", "float_alpha", 70, 15, 100, v -> v + "%", this::placeFloat);
+        } else if (mode() == 2) {
+            segmented(b, "Marginea", new String[]{"Dreapta", "Stânga", "Sus", "Jos"}, edge(), i -> {
+                prefs.edit().putInt("bar_edge", i).apply();
+                applyBarMode();
+                rebuildPanel();
+            });
+            if (edge() == 3) b.addView(info("Jos se poate încurca cu glisarea Android pentru butoanele sistemului."));
+            seek(b, "Grosimea buzei", "lip_mm", 2, 1, 5, v -> v + " mm", this::placeLip);
+            seek(b, "Vizibilitatea buzei", "lip_alpha", 35, 0, 100, v -> v == 0 ? "invizibilă" : v + "%", this::placeLip);
+            segmented(b, "Lungimea buzei", new String[]{"O treime", "Jumătate", "Toată"}, prefs.getInt("lip_len", 1), i -> {
+                prefs.edit().putInt("lip_len", i).apply();
+                placeLip();
+            });
+        }
+        if (mode() != 0) seek(b, "Se ascunde după", "bar_autohide", 4, 2, 10, v -> v + " s", () -> {});
+
+        // ---- Note 8
+        section(b, "Note 8");
+        LinearLayout row = new LinearLayout(this);
+        row.addView(action("☀ Trezește", () -> sendCmd("K WAKE")), new LinearLayout.LayoutParams(0, -2, 1f));
+        Button dim = action("🌙 Întunecă", null);
+        styleSelected(dim, dimOn);
+        dim.setOnClickListener(v -> { setDim(!dimOn); styleSelected(dim, dimOn); });
+        row.addView(dim, new LinearLayout.LayoutParams(0, -2, 1f));
+        b.addView(row);
+        LinearLayout vol = new LinearLayout(this);
+        vol.setGravity(Gravity.CENTER_VERTICAL);
+        vol.addView(Ui.text(this, "Volum", 15), new LinearLayout.LayoutParams(0, -2, 1f));
+        vol.addView(action("  −  ", () -> sendCmd("K VOLDOWN")));
+        vol.addView(action("  +  ", () -> sendCmd("K VOLUP")));
+        b.addView(vol);
+        toggle(b, "🌙 Întunecă automat la conectare", "dim_auto", false, () -> {});
+
+        // ---- Funcții
+        section(b, "Funcții");
+        toggle(b, "Indicator conexiune", "f_indicator", false, this::applyFeatures);
+        toggle(b, "Zoom cu două degete", "f_zoom", false, this::applyFeatures);
+        toggle(b, "Tastatură (⌨ în bară)", "f_keyboard", false, () -> { applyFeatures(); applyBarMode(); });
+        toggle(b, "Clipboard comun", "f_clip", false, () -> {
+            if (prefs.getBoolean("f_clip", false)) { sendCmd("CBON"); sendClipboardIfChanged(); }
+        });
+        toggle(b, "Muzica în notificare", "music_notif", false, () -> {
             if (prefs.getBoolean("music_notif", false)) {
                 // Android 13+: fără permisiunea de notificări, notificarea nu apare deloc
                 if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
@@ -663,37 +765,112 @@ public class ClientActivity extends Activity {
                 MusicService.start(this);
             } else MusicService.stop(this);
         });
-        items.add("Adaugă scurtătură pe ecranul principal"); acts.add(() -> MainActivity.pinClientShortcut(this));
-        items.add("Jurnal"); acts.add(() -> App.showLog(this, "Jurnal (telefonul ăsta)", ClientLog.read(this), () -> ClientLog.clear(this)));
 
-        new AlertDialog.Builder(this)
-                .setTitle("Setări · v" + BuildInfo.version(this))
-                .setItems(items.toArray(new String[0]), (d, i) -> acts.get(i).run())
-                .setNegativeButton("Închide", null)
-                .show();
+        // ---- Altele
+        section(b, "Altele");
+        b.addView(action("Caută actualizări (acum v" + BuildInfo.version(this) + ")", () -> Updater.check(this, true)));
+        Button upHost = action("Actualizează Note 8 de aici", () -> {
+            sendCmd("UPD");
+            Toast.makeText(this, "Note 8 descarcă versiunea nouă; confirmă instalarea pe ecranul lui (în imagine).",
+                    Toast.LENGTH_LONG).show();
+        });
+        upHost.setEnabled(l != null);
+        upHost.setAlpha(l != null ? 1f : 0.4f);
+        b.addView(upHost);
+        b.addView(action("Adaugă scurtătură pe ecranul principal", () -> MainActivity.pinClientShortcut(this)));
+        b.addView(action("Jurnal", () -> App.showLog(this, "Jurnal (telefonul ăsta)", ClientLog.read(this), () -> ClientLog.clear(this))));
     }
 
-    private LinearLayout dialogBox() {
-        LinearLayout l = new LinearLayout(this);
-        l.setOrientation(LinearLayout.VERTICAL);
-        int p = Ui.dp(this, 20);
-        l.setPadding(p, Ui.dp(this, 8), p, 0);
-        return l;
+    // ---- piese pentru panou
+
+    private void section(LinearLayout b, String t) {
+        TextView v = Ui.text(this, t, 13);
+        v.setTextColor(Color.rgb(144, 202, 249));
+        v.setAllCaps(true);
+        v.setPadding(0, Ui.dp(this, 22), 0, Ui.dp(this, 4));
+        b.addView(v);
+    }
+
+    private TextView info(String t) {
+        TextView v = Ui.text(this, t, 13);
+        v.setTextColor(Color.LTGRAY);
+        v.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        return v;
+    }
+
+    private Button action(String t, Runnable r) {
+        Button btn = new Button(this);
+        btn.setText(t);
+        btn.setAllCaps(false);
+        btn.setTextSize(14);
+        btn.setTextColor(Color.WHITE);
+        styleSelected(btn, false);
+        if (r != null) btn.setOnClickListener(v -> r.run());
+        return btn;
+    }
+
+    private void styleSelected(Button btn, boolean on) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(on ? ACCENT : Color.rgb(52, 52, 62));
+        bg.setCornerRadius(Ui.dp(this, 10));
+        btn.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(Ui.dp(this, 2), Ui.dp(this, 3), Ui.dp(this, 2), Ui.dp(this, 3));
+        if (btn.getLayoutParams() == null) btn.setLayoutParams(lp);
+    }
+
+    /** Comutator real: arată starea și o schimbă pe loc, fără să închidă panoul. */
+    private void toggle(LinearLayout b, String label, String key, boolean def, Runnable after) {
+        android.widget.Switch sw = new android.widget.Switch(this);
+        sw.setText(label);
+        sw.setTextSize(15);
+        sw.setTextColor(Color.WHITE);
+        sw.setChecked(prefs.getBoolean(key, def));
+        sw.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        sw.setOnCheckedChangeListener((v, on) -> {
+            prefs.edit().putBoolean(key, on).apply();
+            after.run();
+        });
+        b.addView(sw, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    /** Variante alăturate; cea aleasă e colorată. */
+    private void segmented(LinearLayout b, String label, String[] opts, int sel, java.util.function.IntConsumer onSel) {
+        TextView t = Ui.text(this, label, 15);
+        t.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 2));
+        b.addView(t);
+        LinearLayout row = new LinearLayout(this);
+        Button[] bs = new Button[opts.length];
+        for (int i = 0; i < opts.length; i++) {
+            Button btn = action(opts[i], null);
+            btn.setTextSize(13);
+            btn.setPadding(0, 0, 0, 0);
+            styleSelected(btn, i == sel);
+            final int idx = i;
+            btn.setOnClickListener(v -> {
+                for (int k = 0; k < bs.length; k++) styleSelected(bs[k], k == idx);
+                onSel.accept(idx);
+            });
+            bs[i] = btn;
+            row.addView(btn, new LinearLayout.LayoutParams(0, Ui.dp(this, 40), 1f));
+        }
+        b.addView(row);
     }
 
     private interface IntFmt { String f(int v); }
 
     /** Glisor care salvează și aplică imediat (vezi efectul pe loc). */
     private void seek(LinearLayout l, String title, String key, int def, int min, int max, IntFmt fmt, Runnable apply) {
-        TextView t = new TextView(this);
+        TextView t = Ui.text(this, "", 15);
         int v = prefs.getInt(key, def);
         t.setText(title + ": " + fmt.f(v));
-        t.setPadding(0, Ui.dp(this, 12), 0, 0);
+        t.setPadding(0, Ui.dp(this, 10), 0, 0);
         SeekBar sb = new SeekBar(this);
         sb.setMax(max - min);
         sb.setProgress(v - min);
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
+                if (!u) return;
                 t.setText(title + ": " + fmt.f(p + min));
                 prefs.edit().putInt(key, p + min).apply();
                 apply.run();
@@ -705,61 +882,12 @@ public class ClientActivity extends Activity {
         l.addView(sb);
     }
 
-    private void radios(LinearLayout l, String title, String key, int def, String[] labels, Runnable apply) {
-        TextView t = new TextView(this);
-        t.setText(title);
-        t.setPadding(0, Ui.dp(this, 12), 0, 0);
-        l.addView(t);
-        RadioGroup g = new RadioGroup(this);
-        g.setOrientation(RadioGroup.HORIZONTAL);
-        int cur = prefs.getInt(key, def);
-        for (int i = 0; i < labels.length; i++) {
-            RadioButton r = new RadioButton(this);
-            r.setText(labels[i]);
-            r.setId(View.generateViewId());
-            g.addView(r);
-            if (i == cur) r.setChecked(true);
-            final int idx = i;
-            r.setOnCheckedChangeListener((b, on) -> { if (on) { prefs.edit().putInt(key, idx).apply(); apply.run(); } });
-        }
-        l.addView(g);
-    }
-
-    private void barSettings() {
-        LinearLayout l = dialogBox();
-        LinearLayout extra = dialogBox();
-        extra.setPadding(0, 0, 0, 0);
-        Runnable rebuild = () -> {
-            applyBarMode();
-            extra.removeAllViews();
-            int m = mode();
-            if (m == 1) {
-                seek(extra, "Mărimea butonului", "float_size", 48, 32, 72, v -> v + " dp", this::placeFloat);
-                seek(extra, "Vizibilitate", "float_alpha", 70, 15, 100, v -> v + "%", this::placeFloat);
-            } else if (m == 2) {
-                radios(extra, "Marginea", "bar_edge", 0, new String[]{"Dreapta", "Stânga", "Sus", "Jos"}, this::applyBarMode);
-                seek(extra, "Grosimea buzei", "lip_mm", 2, 1, 5, v -> v + " mm", this::placeLip);
-                seek(extra, "Vizibilitatea buzei", "lip_alpha", 35, 0, 100, v -> v == 0 ? "invizibilă" : v + "%", this::placeLip);
-                radios(extra, "Lungimea buzei", "lip_len", 1, new String[]{"O treime", "Jumătate", "Toată"}, this::placeLip);
-            }
-            if (m != 0) seek(extra, "Se ascunde după", "bar_autohide", 4, 2, 10, v -> v + " s", () -> {});
-        };
-        radios(l, "Mod", "bar_mode", 0, new String[]{"Fixă", "Plutitor", "Margine"}, rebuild);
-        l.addView(extra);
-        rebuild.run();
-        if (mode() == 2) {
-            TextView h = new TextView(this);
-            h.setText("Jos se poate încurca cu glisarea Android pentru butoanele sistemului.");
-            h.setPadding(0, Ui.dp(this, 8), 0, 0);
-            l.addView(h);
-        }
-        ScrollView sv = new ScrollView(this);
-        sv.addView(l);
-        new AlertDialog.Builder(this)
-                .setTitle("Bara de butoane")
-                .setView(sv)
-                .setPositiveButton("Gata", null)
-                .show();
+    private LinearLayout dialogBox() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        int p = Ui.dp(this, 20);
+        l.setPadding(p, Ui.dp(this, 8), p, 0);
+        return l;
     }
 
     private void askAddresses() {
@@ -810,6 +938,7 @@ public class ClientActivity extends Activity {
                     prefs.edit().putString("pair_code", et.getText().toString().trim()).apply();
                     askedCode = false;
                     closeLink();
+                    rebuildPanel();
                 })
                 .setNegativeButton("Renunță", null)
                 .show();
@@ -864,6 +993,7 @@ public class ClientActivity extends Activity {
                 String how = l.viaTailscale ? "prin Tailscale" : "acasă (Wi-Fi)";
                 ClientLog.add(this, "Conectat la " + l.address + " " + how + (fast ? ", prioritate Răspuns" : ""));
                 setOverlay("Conectat " + how + ", aștept imaginea…");
+                ui.post(this::rebuildPanel);
                 shown = false;
                 needKey = true;
                 codecConfig = null;
